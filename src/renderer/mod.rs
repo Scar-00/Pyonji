@@ -12,6 +12,7 @@ use wgpu::{
 };
 
 use crate::terminal::{CursorState, Divider, PaneGeometry, SplitDirection};
+use crate::profiling::Stamp;
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Color([u8; 4]);
@@ -190,6 +191,7 @@ impl Renderer {
         ];
         //  TODO(K): paraellize this -- maybe this will allow proper line shaping without having a
         //  performance impact
+        let build_cells = Stamp::now();
         for pane in panes {
             if pane.geometry.cols == 0 || pane.geometry.rows == 0 {
                 continue;
@@ -335,6 +337,16 @@ impl Renderer {
             }
         }
 
+        build_cells.record_since("render.build_cells");
+        profile_value!(
+            "render.cells_per_frame",
+            panes
+                .iter()
+                .map(|p| usize::from(p.geometry.rows) * usize::from(p.geometry.cols))
+                .sum::<usize>()
+        );
+
+        let build_chrome = Stamp::now();
         if let Some(preedit) = ime_preedit {
             self.draw_ime_preedit(preedit, screen_size);
         }
@@ -412,6 +424,11 @@ impl Renderer {
                 }
             }
         }
+        build_chrome.record_since("render.build_chrome");
+        profile_value!("render.background_quads", self.background_renderer.quad_count());
+        profile_value!("render.glyph_quads", self.terminal_renderer.quad_count());
+
+        profile_scope!("render.encode_submit");
         let mut encoder = self
             .device
             .create_command_encoder(&CommandEncoderDescriptor {

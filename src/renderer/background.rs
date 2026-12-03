@@ -165,6 +165,12 @@ impl BackgroundRenderer {
         self.indices.clear();
     }
 
+    /// Rectangles queued for the next [`Self::render`].
+    #[allow(dead_code)]
+    pub fn quad_count(&self) -> usize {
+        self.vertices.len() / 4
+    }
+
     pub fn add_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
         let idx = self.vertices.len() as u16;
         self.vertices.push(Vertex { pos: [x, y], color });

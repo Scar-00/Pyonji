@@ -330,6 +330,7 @@ impl Focusable for StatusBar {
 
 impl Render for StatusBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        profile_scope!("ui.status_bar.render");
         let dimmed = gpui_component::WindowExt::has_active_dialog(window, cx);
         let theme = cx.theme();
         h_flex()

@@ -51,6 +51,7 @@ impl Selection {
     }
 
     pub fn text(&self, screen: &vt100::Screen) -> String {
+        profile_scope!("selection.text");
         let (start, end) = self.range();
         let mut screen = screen.clone();
         let mut result = String::new();
@@ -91,9 +92,13 @@ impl Selection {
 mod tests {
     use super::Selection;
 
+    fn nz(n: u16) -> std::num::NonZeroU16 {
+        std::num::NonZeroU16::new(n).unwrap()
+    }
+
     #[test]
     fn copies_both_drag_directions_multiline_and_unicode() {
-        let mut parser = vt100::Parser::new(3, 20, 20);
+        let mut parser = vt100::Parser::new(nz(3), nz(20), 20);
         parser.process("hello 世界\r\nsecond line".as_bytes());
         let screen = parser.screen();
         let mut selection = Selection::new(screen, 0, 1);
@@ -110,7 +115,7 @@ mod tests {
 
     #[test]
     fn preserves_soft_wraps_and_scrollback_ranges() {
-        let mut parser = vt100::Parser::new(2, 5, 20);
+        let mut parser = vt100::Parser::new(nz(2), nz(5), 20);
         parser.process(b"abcdefghij\r\nklmno\r\npqrst");
         parser.screen_mut().set_scrollback(2);
         let mut selection = Selection::new(parser.screen(), 0, 0);

@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::terminal::SessionId;
+use crate::profiling::Stamp;
 use anyhow::{Context, Result};
 use async_channel::Sender;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -20,11 +21,16 @@ pub struct Pty {
     master: Box<dyn MasterPty>,
     writer: Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller>,
+    /// When the oldest input not yet followed by output was written, for the
+    /// profiler's input-to-echo latency. Zero-sized without `profiling`.
+    input_stamp: Option<Stamp>,
 }
 
 pub enum Event {
     Closed(SessionId),
-    Data(SessionId, Vec<u8>),
+    /// Output read from a session's PTY, stamped when it was read so the
+    /// profiler can measure how long it waited for the UI thread.
+    Data(SessionId, Vec<u8>, Stamp),
     ProgramChanged((SessionId, String)),
     ConfigChanged,
     LuaPrint(String),
@@ -91,7 +97,10 @@ impl Pty {
                         break;
                     }
                     Ok(n) => {
-                        _ = tx.send_blocking(Event::Data(id, buf[..n].to_vec()));
+                        profile_count!("pty.read.bytes", n);
+                        profile_value!("pty.read.chunk_bytes", n);
+                        let stamp = Stamp::now();
+                        _ = tx.send_blocking(Event::Data(id, buf[..n].to_vec(), stamp));
                     }
                 }
             }
@@ -101,6 +110,7 @@ impl Pty {
             master: pair.master,
             writer: Self::spawn_writer(writer),
             killer,
+            input_stamp: None,
         })
     }
 
@@ -160,7 +170,10 @@ impl Pty {
                         break;
                     }
                     Ok(n) => {
-                        _ = tx.send_blocking(Event::Data(id, buf[..n].to_vec()));
+                        profile_count!("pty.read.bytes", n);
+                        profile_value!("pty.read.chunk_bytes", n);
+                        let stamp = Stamp::now();
+                        _ = tx.send_blocking(Event::Data(id, buf[..n].to_vec(), stamp));
                     }
                 }
             }
@@ -170,6 +183,7 @@ impl Pty {
             master: pair.master,
             writer: Self::spawn_writer(writer),
             killer,
+            input_stamp: None,
         })
 
         /*const SSH_SOCKET: Token = Token(0);
@@ -182,7 +196,6 @@ impl Pty {
         session.set_tcp_stream(stream);
         session.handshake()?;
 
-        session.userauth_password("ive", "FifI-0808")?;
         if !session.authenticated() {
             anyhow::bail!("failed to auth session");
         }
@@ -263,7 +276,13 @@ impl Pty {
     }
 
     pub fn add_bytes(&mut self, buf: impl AsRef<[u8]>) {
+        self.input_stamp.get_or_insert_with(Stamp::now);
         _ = self.writer.force_send(buf.as_ref().to_vec());
+    }
+
+    /// The stamp of the oldest input still waiting for output, cleared.
+    pub fn take_input_stamp(&mut self) -> Option<Stamp> {
+        self.input_stamp.take()
     }
 
     pub fn add_csi_key(&mut self, csi_param: Option<u8>, byte: u8) {

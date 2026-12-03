@@ -1,6 +1,6 @@
 mod system;
 
-pub use system::{DEFAULT_FAMILIES, prewarm as prewarm_system_fonts, resolve_family};
+pub use system::{prewarm as prewarm_system_fonts, resolve_family, DEFAULT_FAMILIES};
 
 use std::{borrow::Cow, mem, sync::Arc};
 
@@ -8,13 +8,13 @@ use bytemuck::{Pod, Zeroable};
 use etagere::{AtlasAllocator, BucketedAtlasAllocator};
 use smallvec::SmallVec;
 use swash::{
-    CacheKey, Charmap, FontRef,
     scale::{
-        Render, ScaleContext, Source, StrikeWith,
         image::{Content, Image},
+        Render, ScaleContext, Source, StrikeWith,
     },
     shape::{Direction, ShapeContext},
     zeno::{Format, Placement, Vector},
+    CacheKey, Charmap, FontRef,
 };
 use wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
@@ -185,7 +185,7 @@ pub struct TerminalRenderer {
     vertex_buffer: Buffer,
     index_buffer: Buffer,
     vertices: Vec<Vertex>,
-    indices: Vec<u16>,
+    indices: Vec<u32>,
     glyph_atlas_texture: Texture,
     image_atlas_texture: Texture,
 
@@ -265,6 +265,8 @@ impl TerminalRenderer {
         if let Some(Some(glyph)) = self.glyph_map(variant).get(glyph_id as usize) {
             return Some(*glyph);
         }
+        profile_scope!("glyph.rasterize_upload");
+        profile_count!("glyph.cache_miss");
 
         let image = self.load_glyph(variant, glyph_id)?;
         let size = etagere::size2(
@@ -730,12 +732,18 @@ impl TerminalRenderer {
         }
     }
 
+    /// Glyphs queued for the next [`Self::render`].
+    #[allow(dead_code)]
+    pub fn quad_count(&self) -> usize {
+        self.vertices.len() / 4
+    }
+
     pub fn render(&mut self, device: &Device, queue: &Queue, pass: &mut RenderPass) {
         self.finalize(device, queue);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.uniform_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.set_index_buffer(self.index_buffer.slice(..), IndexFormat::Uint16);
+        pass.set_index_buffer(self.index_buffer.slice(..), IndexFormat::Uint32);
         pass.draw_indexed(0..self.indices.len() as u32, 0, 0..1);
         self.vertices.clear();
         self.indices.clear();
@@ -888,6 +896,7 @@ impl TerminalRenderer {
         color: Color,
         bold: bool,
     ) {
+        profile_scope!("glyph.shape_cluster");
         let variant = self.text_font_variant_for_cluster(cluster, bold);
         let font = match variant {
             FontVariant::Normal => &self.normal_font,

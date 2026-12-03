@@ -1,4 +1,5 @@
 use crate::Pyonji;
+use crate::profiling::Stamp;
 use crate::renderer::{Pane as RendererPane, *};
 use crate::terminal::{Divider, PaneGeometry, PanePathStep, SessionId, SplitDirection};
 
@@ -28,6 +29,9 @@ pub struct Terminal {
     pub divider_drag: Option<DividerDrag>,
     /// A dialog is open over the terminal, so the grid is drawn darkened.
     dimmed: bool,
+    /// When the last frame was drawn, for the profiler's frame interval.
+    /// Zero-sized without `profiling`.
+    last_frame: Stamp,
 }
 
 impl Terminal {
@@ -51,6 +55,7 @@ impl Terminal {
             resize_mode_held: false,
             divider_drag: None,
             dimmed: false,
+            last_frame: Stamp::now(),
         }
     }
 
@@ -210,6 +215,7 @@ impl Terminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        profile_scope!("ui.terminal.sync_surface");
         let Some(context) = self.ensure_context(window) else {
             return;
         };
@@ -274,6 +280,7 @@ impl Terminal {
     }
 
     fn paint(&mut self, cx: &mut Context<Self>) {
+        profile_scope!("ui.terminal.paint");
         let Some(pyonji) = self.pyonji.upgrade() else {
             println!("failed to upgrade py");
             return;
@@ -298,6 +305,9 @@ impl Terminal {
             let Some(session) = pyonji.session_manager.session(session_id) else {
                 continue;
             };
+            if let Some(stamp) = session.input_stamp.take() {
+                stamp.record_since("input.key_to_frame");
+            }
             pane_data.push(RendererPane {
                 screen: session.vt.screen(),
                 cursor_style: &session.cursor_style,
@@ -328,6 +338,8 @@ impl Terminal {
                 0.0
             },
         };
+        self.last_frame.lap("frame.interval");
+        profile_count!("frame.count");
         _ = renderer.render(
             target.view(),
             &pane_data,
@@ -359,7 +371,9 @@ impl Terminal {
 
 impl Render for Terminal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        profile_count!("ui.terminal.render");
         container_query(cx.processor(|this, size: Size<Pixels>, window, cx| {
+            profile_scope!("ui.terminal.frame");
             this.sync_surface(size, window, cx);
             // The dialog's own backdrop can't cover the GPU surface, so the
             // grid darkens itself while one is open.

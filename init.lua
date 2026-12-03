@@ -83,17 +83,16 @@ end
 py:register("open", open);
 
 py:config({
-    font_family = "Iosevka",
-    font_size = 38.0,
+    font_family = "Iosevka Term",
+    font_size = 30.0,
     line_height = 1.1,
     fullscreen = false,
     ssh_sessions = {
-        {
-            name = "ive",
-            ip = "192.168.178.20",
-        }
+        { name = "ive", ip = "192.168.178.20", },
+        { name = "box", user_name = "ahri", ip = "192.168.178.49", },
     },
     status_height = 0.75,
+    shell = "bash",
 });
 
 function NextFreeTab()
@@ -104,7 +103,6 @@ function NextFreeTab()
     return nil;
 end
 
-py:bind('<ctrl-b> p', py.open_palette());
 py:bind('<ctrl-b> l', py.open_lua());
 py:bind('<ctrl-b> r', py.open_rename());
 py:bind('<ctrl-b> f', py.open_sessions());
@@ -129,5 +127,50 @@ end)
 
 py:bind('<ctrl-b> v', py.split('v'));
 py:bind('<ctrl-b> h', py.split('h'));
+py:bind('<ctrl-b> w', py.focus_next_pane());
 
-py:bind('<ctrl-b> d', py.detach());
+DetachedSessions = {};
+
+py:bind('<ctrl-b> d', function()
+    local session = py.active_session;
+    if py:detach() then
+        table.insert(DetachedSessions, session);
+    end
+end)
+
+py:bind('<ctrl-b> a', function ()
+    local session = table.remove(DetachedSessions);
+    if session ~= nil then
+        py:attach(session, math.min(py.current_tab + 1, 9));
+    end
+end)
+
+py:bind('<ctrl-b> p', py.open_palette());
+py:bind('<ctrl-b> right', function()
+    local tab = NextFreeTab();
+    if tab == nil then return; end
+    py:move_to(tab);
+end)
+
+py:bind('<ctrl-b> left', function()
+    local tab = math.max(py.current_tab - 1, 0);
+    py:move_to(tab);
+end)
+
+function CleanUpWorkspace()
+    local tabs = {};
+
+    for _, tab in pairs(py.sessions) do
+        for _, session in pairs(tab) do
+            table.insert(tabs, session);
+        end
+    end
+
+    local tab = 0;
+    for _, session in pairs(tabs) do
+        py:attach(session, tab);
+        tab = math.min(tab + 1, 8);
+    end
+end
+
+py:register('clean', CleanUpWorkspace);

@@ -10,6 +10,9 @@
     clippy::type_complexity
 )]
 
+#[macro_use]
+mod profiling;
+
 mod assets;
 mod commands;
 mod config;
@@ -20,6 +23,8 @@ mod renderer;
 mod terminal;
 mod ui;
 mod util;
+#[cfg(all(test, feature = "profiling"))]
+mod bench;
 
 use assets::{GlobalAssets, PyonjiAsset, PyonjiAssetsSource};
 #[cfg(windows)]
@@ -77,6 +82,7 @@ struct Cli {
 }
 
 fn main() {
+    profiling::init();
     renderer::prewarm_system_fonts();
     cfg_select! {
         feature = "install" => {
@@ -342,6 +348,9 @@ impl Pyonji {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 if let Ok(event) = rx.recv().await {
+                    // Events still waiting behind this one: a growing backlog
+                    // means the UI thread can't keep up with the PTYs.
+                    profile_value!("event.backlog", rx.len());
                     _ = this.update_in(cx, |this, window, cx| match event {
                         Event::Closed(id) => {
                             if this.close_session(id, cx) && this.session_manager.is_empty() {
@@ -349,8 +358,11 @@ impl Pyonji {
                             }
                             cx.notify();
                         }
-                        Event::Data(id, data) => {
+                        Event::Data(id, data, stamp) => {
+                            stamp.record_since("event.data.queue_latency");
+                            profile_scope!("event.data.handle");
                             this.session_manager.update_session(id, &data);
+                            profile_count!("event.data.notify");
                             cx.notify();
                         }
                         Event::ProgramChanged((id, title)) => {
@@ -360,6 +372,7 @@ impl Pyonji {
                             }
                         }
                         Event::ConfigChanged => {
+                            profile_scope!("config.load");
                             if let Err(e) = config::load(this, window, cx) {
                                 window.dispatch_action(Box::new(PushError::new(e)), cx);
                             }
@@ -683,6 +696,7 @@ impl Pyonji {
 
 impl Render for Pyonji {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        profile_scope!("ui.root.render");
         let dimmed = window.has_active_dialog(cx);
         let theme = cx.theme();
         // The grid dims itself under a dialog; the frame around it follows,

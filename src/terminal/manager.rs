@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::cell::Cell;
 use async_channel::Sender;
 use mlua::prelude::*;
 use std::{collections::HashMap, num::NonZero, path::Path};
@@ -304,6 +305,7 @@ impl SessionManager {
                 mouse_pressed_button: None,
                 last_mouse_cell: None,
                 selection: None,
+                input_stamp: Cell::new(None),
             },
         );
         Ok(id)
@@ -341,6 +343,7 @@ impl SessionManager {
                 mouse_pressed_button: None,
                 last_mouse_cell: None,
                 selection: None,
+                input_stamp: Cell::new(None),
             },
         );
         Ok(id)
@@ -357,7 +360,17 @@ impl SessionManager {
         // Grid coordinates stop referring to the selected text after output changes.
         // Clearing prevents Copy from silently copying a different command result.
         session.selection = None;
-        session.interrupt_pty_data(data);
+        if let Some(stamp) = session.pty.take_input_stamp() {
+            // First output after the user typed: the shell's echo.
+            stamp.record_since("input.key_to_pty_output");
+            session.input_stamp.set(Some(stamp));
+        }
+        {
+            profile_scope!("session.cursor_style_scan");
+            session.interrupt_pty_data(data);
+        }
+        profile_scope!("vt.process");
+        profile_count!("vt.process.bytes", data.len());
         session.vt.process(data);
     }
 
@@ -381,6 +394,7 @@ impl SessionManager {
             return;
         };
         session.selection = None;
+        profile_scope!("vt.resize");
         session.pty.resize(rows, cols);
         session
             .vt
@@ -405,7 +419,12 @@ mod tests {
             proxy,
             pty,
         };
-        let mut vt = vt100::Parser::new_with_callbacks(24, 80, 0, cb);
+        let mut vt = vt100::Parser::new_with_callbacks(
+            NonZero::new(24).unwrap(),
+            NonZero::new(80).unwrap(),
+            0,
+            cb,
+        );
         vt.process(input);
         std::iter::from_fn(|| replies.try_recv().ok())
             .map(|reply| String::from_utf8(reply).unwrap())
