@@ -74,9 +74,9 @@ impl Selection {
                 } else {
                     1
                 };
-                end.col.saturating_add(width).min(cols)
+                end.col.saturating_add(width).min(cols.get())
             } else {
-                cols
+                cols.get()
             };
             result.push_str(&screen.contents_between(row, from, row, to));
             if absolute_row != end.row && !screen.row_wrapped(row) {

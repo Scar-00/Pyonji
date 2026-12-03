@@ -3,10 +3,10 @@ use crate::terminal::{SessionId, SplitDirection};
 use crate::ui::OverlayScreen;
 use crate::util::UnsafeRefMut;
 use crate::{EnterLuaRepl, EnterRename, ExecKeybind, OpenPalette, Pyonji};
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{anyhow, Context as _, Result};
 use async_channel::Sender;
 use gpui::{App, Context, Entity, EntityId, KeyBinding, WeakEntity, Window};
-use mlua::{FromLua, prelude::*};
+use mlua::{prelude::*, FromLua};
 use notify::RecursiveMode;
 use path_absolutize::*;
 use std::fmt::Debug;
@@ -160,6 +160,9 @@ impl LuaUserData for LuaProxy {
             }
             if let Some(editor) = config_option_value::<String>(lua, &table, "editor") {
                 this.py.editor = editor;
+            }
+            if let Some(shell) = config_option_value::<String>(lua, &table, "shell") {
+                this.py.desired_shell = shell;
             }
             this.py.terminal.update(this.cx.app.as_mut(), |term, _| {
                 let Some(renderer) = term.renderer.as_mut() else {
@@ -749,7 +752,7 @@ pub(crate) mod util {
             feature = "install" => {
                 dirs::config_local_dir().map(|dir| dir.join("pyonji").join("init.lua"))
             }
-            _ => Some("init.lua".into())
+            _ => Some("init.lua".into()),
         }
     }
 

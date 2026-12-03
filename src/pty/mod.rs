@@ -37,6 +37,7 @@ impl Pty {
         tx: Sender<Event>,
         id: SessionId,
         path: Option<&Path>,
+        shell: Option<String>
     ) -> Result<Self> {
         let system = native_pty_system();
         let pair = system
@@ -47,8 +48,9 @@ impl Pty {
                 pixel_height: 0,
             })
             .context("failed to open pty pair")?;
-
-        let program_name = Self::get_shell();
+        let shell = shell.map(|shell| which::which(shell).ok()).flatten();
+        let shell = shell.map(|shell| shell.display().to_string());
+        let program_name = shell.unwrap_or(Self::get_shell());
         let mut cmd = CommandBuilder::new(program_name);
         if let Some(path) = path {
             cmd.cwd(path);

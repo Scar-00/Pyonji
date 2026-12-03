@@ -171,6 +171,7 @@ struct Pyonji {
     ssh_sessions: Vec<SshConnection>,
     registered_callbacks: Vec<LuaAction>,
     editor: Option<String>,
+    desired_shell: Option<String>,
 }
 
 impl Pyonji {
@@ -244,6 +245,7 @@ impl Pyonji {
             ssh_sessions: vec![],
             registered_callbacks: vec![],
             editor: None,
+            desired_shell: None,
         }
     }
 
@@ -383,7 +385,7 @@ impl Pyonji {
                 }
                 let res = this
                     .session_manager
-                    .create_session(20, 80, this.cli.path.as_deref());
+                    .create_session(20, 80, this.cli.path.as_deref(), this.desired_shell.clone());
                 match res {
                     Ok(id) => {
                         this.tabs[0] = Some(TerminalTab::new(id));
@@ -1016,7 +1018,7 @@ impl Pyonji {
         let path = owned_dir.as_deref().or(cwd.as_deref());
         let id = self
             .session_manager
-            .create_session(20, 80, path)
+            .create_session(20, 80, path, self.desired_shell.clone())
             .map_err(mlua::Error::external)?;
         if self.tabs[slot].is_none() {
             self.tabs[slot] = Some(TerminalTab::new(id));
@@ -1086,7 +1088,7 @@ impl Pyonji {
         }
         let id = self
             .session_manager
-            .create_session(20, 80, self.default_cwd.as_deref())?;
+            .create_session(20, 80, self.default_cwd.as_deref(), self.desired_shell.clone())?;
         let placed = self.tabs[current]
             .as_mut()
             .is_some_and(|tab| tab.split_active(direction, id));
@@ -1207,6 +1209,7 @@ impl Pyonji {
                 terminal.rows.max(1),
                 terminal.cols.max(1),
                 self.default_cwd.as_deref(),
+                self.desired_shell.clone()
             ) {
                 Ok(id) => id,
                 Err(error) => {

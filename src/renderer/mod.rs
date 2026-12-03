@@ -1,7 +1,7 @@
 mod background;
 mod glyph;
 pub use background::BackgroundRenderer;
-pub use glyph::{DEFAULT_FAMILIES, TerminalRenderer, prewarm_system_fonts, resolve_family};
+pub use glyph::{prewarm_system_fonts, resolve_family, TerminalRenderer, DEFAULT_FAMILIES};
 
 use anyhow::Result;
 use unicode_segmentation::UnicodeSegmentation;
@@ -195,8 +195,8 @@ impl Renderer {
                 continue;
             }
             let (rows, cols) = pane.screen.size();
-            for row in 0..rows {
-                for col in 0..cols {
+            for row in 0..rows.get() {
+                for col in 0..cols.get() {
                     let Some(cell) = pane.screen.cell(row, col) else {
                         continue;
                     };

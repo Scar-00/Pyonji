@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_channel::Sender;
 use mlua::prelude::*;
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, num::NonZero, path::Path};
 
 use crate::{
     pty::{Event, Pty, SshConnection},
@@ -129,7 +129,7 @@ impl CB {
         let cursor = || {
             let (row, col) = screen.cursor_position();
             let cols = screen.size().1;
-            (row + 1, (col + 1).min(cols))
+            (row + 1, (col + 1).min(cols.get()))
         };
         match (i1, i2, c) {
             // DSR: operating status and cursor position.
@@ -277,10 +277,11 @@ impl SessionManager {
         rows: u16,
         cols: u16,
         path: Option<&Path>,
+        shell: Option<String>,
     ) -> Result<SessionId> {
         let id = SessionId(self.current_id);
         self.current_id += 1;
-        let pty = Pty::new(rows, cols, self.proxy.clone(), id, path)?;
+        let pty = Pty::new(rows, cols, self.proxy.clone(), id, path, shell)?;
         let writer = pty.writer();
         self.sessions.insert(
             id,
@@ -288,8 +289,8 @@ impl SessionManager {
                 _id: id,
                 pty,
                 vt: vt100::Parser::new_with_callbacks(
-                    rows,
-                    cols,
+                    vt100::Parser::DEFAULT_ROWS,
+                    vt100::Parser::DEFAULT_COLS,
                     2000,
                     CB {
                         id,
@@ -325,8 +326,8 @@ impl SessionManager {
                 _id: id,
                 pty,
                 vt: vt100::Parser::new_with_callbacks(
-                    rows,
-                    cols,
+                    vt100::Parser::DEFAULT_ROWS,
+                    vt100::Parser::DEFAULT_COLS,
                     2000,
                     CB {
                         id,
@@ -381,7 +382,10 @@ impl SessionManager {
         };
         session.selection = None;
         session.pty.resize(rows, cols);
-        session.vt.screen_mut().set_size(rows, cols);
+        session
+            .vt
+            .screen_mut()
+            .set_size(NonZero::new(rows).unwrap(), NonZero::new(cols).unwrap());
     }
 
     pub fn is_empty(&self) -> bool {
@@ -487,12 +491,10 @@ mod tests {
 
     #[test]
     fn color_changes_and_other_oscs_get_no_reply() {
-        assert!(
-            replies_to(
-                b"\x1b]11;#ffffff\x07\x1b]4;1;rgb:ff/00/00\x07\x1b]12;?\x07\x1b]4;300;?\x07"
-            )
-            .is_empty()
-        );
+        assert!(replies_to(
+            b"\x1b]11;#ffffff\x07\x1b]4;1;rgb:ff/00/00\x07\x1b]12;?\x07\x1b]4;300;?\x07"
+        )
+        .is_empty());
     }
 
     #[test]
