@@ -8,7 +8,6 @@ use ahash::AHashMap;
 
 use bytemuck::{Pod, Zeroable};
 use etagere::{AtlasAllocator, BucketedAtlasAllocator};
-use smallvec::SmallVec;
 use swash::{
     scale::{
         image::{Content, Image},
@@ -127,6 +126,10 @@ pub enum FontVariant {
     Emoji,
 }
 
+impl FontVariant {
+    const COUNT: usize = 5;
+}
+
 type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// A face's bytes, whether embedded, mapped from an installed file, or
@@ -185,12 +188,35 @@ enum CachedGlyph {
     Ready(Glyph),
 }
 
-/// A grapheme cluster shaped once: the face it is drawn in and its glyphs
-/// with their offsets from the cell origin.
-#[derive(Debug, Clone)]
-struct ShapedCluster {
-    variant: FontVariant,
-    glyphs: SmallVec<[(u16, f32, f32); 4]>,
+/// One glyph of a shaped run.
+#[derive(Debug, Clone, Copy)]
+struct ShapedGlyph {
+    /// Where in the run's text the glyph's cluster starts, which picks the
+    /// cell it is drawn from.
+    offset: u32,
+    id: u16,
+    /// Offset from that cell's origin.
+    x: f32,
+    y: f32,
+}
+
+/// A cell queued into the run being built.
+#[derive(Debug, Clone, Copy)]
+struct RunCell {
+    /// Where the cell's text starts in the run's text.
+    offset: u32,
+    x: f32,
+    color: Color,
+}
+
+/// Neighbouring cells of a line, in one face, waiting to be shaped together
+/// so the font's ligatures and contextual alternates can join them.
+#[derive(Debug, Default)]
+struct LineRun {
+    variant: Option<FontVariant>,
+    y: f32,
+    text: String,
+    cells: Vec<RunCell>,
 }
 
 pub struct TerminalRenderer {
@@ -200,6 +226,9 @@ pub struct TerminalRenderer {
     /// The installed family the normal and bold faces come from, so
     /// reloading an unchanged config doesn't load them again.
     font_family: String,
+    /// Whether neighbouring cells are shaped together; see
+    /// [`TerminalRenderer::set_ligatures`].
+    ligatures: bool,
 
     _shader: ShaderModule,
     pipeline: RenderPipeline,
@@ -225,9 +254,11 @@ pub struct TerminalRenderer {
     ime_glyph_map: Vec<CachedGlyph>,
     icon_glyph_map: Vec<CachedGlyph>,
     emoji_glyph_map: Vec<CachedGlyph>,
-    /// Shaped clusters, indexed by `bold`. Offsets depend on the font size,
-    /// so this is cleared with the glyph maps and on size changes.
-    shaped_clusters: [AHashMap<Box<str>, ShapedCluster>; 2],
+    /// Shaped runs by their text, one map per [`FontVariant`]. Offsets
+    /// depend on the font size, so this is cleared with the glyph maps and on
+    /// size changes.
+    shaped_runs: [AHashMap<Box<str>, Arc<[ShapedGlyph]>>; FontVariant::COUNT],
+    run: LineRun,
     glyph_atlas: BucketedAtlasAllocator,
     image_atlas: AtlasAllocator,
     atlas_size: [f32; 2],
@@ -241,8 +272,9 @@ impl TerminalRenderer {
     const EMOJI_FONT: &[u8] = include_bytes!("../../../resources/fonts/NotoEmoji.ttf");
     const DEFAULT_BUFFER_SIZE: u64 = (1024 * 16) * 32;
     const MAX_ATLAS_DIMENSION: u32 = 2048;
-    /// Distinct clusters kept shaped before the cache starts over.
-    const MAX_SHAPED_CLUSTERS: usize = 4096;
+    /// Distinct runs kept shaped per face before its cache starts over.
+    /// Runs are words, so a screen holds far fewer than this.
+    const MAX_SHAPED_RUNS: usize = 8192;
 
     fn load_glyph(&mut self, variant: FontVariant, id: u16) -> Option<Image> {
         let font = match variant {
@@ -270,16 +302,6 @@ impl TerminalRenderer {
         .offset(offset)
         .transform(None)
         .render(&mut scaler, id)
-    }
-
-    fn get_or_create_glyph(
-        &mut self,
-        queue: &Queue,
-        variant: FontVariant,
-        glyph: impl Into<u32>,
-    ) -> Option<Glyph> {
-        let glyph_id = self.font(variant).charmap().map(glyph);
-        self.get_or_create_glyph_id(queue, variant, glyph_id)
     }
 
     fn get_or_create_glyph_id(
@@ -664,6 +686,7 @@ impl TerminalRenderer {
             font_size,
             cell_width: Self::measure_cell_width(&normal_font, font_size),
             font_family: font_family.to_owned(),
+            ligatures: true,
 
             _shader: shader,
             pipeline,
@@ -680,7 +703,8 @@ impl TerminalRenderer {
             ime_glyph_map: Vec::new(),
             icon_glyph_map: Vec::new(),
             emoji_glyph_map: Vec::new(),
-            shaped_clusters: Default::default(),
+            shaped_runs: Default::default(),
+            run: LineRun::default(),
             scale_context: ScaleContext::new(),
             shape_context: ShapeContext::new(),
             normal_font,
@@ -703,19 +727,25 @@ impl TerminalRenderer {
         self.ime_glyph_map.clear();
         self.icon_glyph_map.clear();
         self.emoji_glyph_map.clear();
-        self.clear_shaped_clusters();
+        self.clear_shaped_runs();
     }
 
-    fn clear_shaped_clusters(&mut self) {
-        for map in &mut self.shaped_clusters {
+    fn clear_shaped_runs(&mut self) {
+        for map in &mut self.shaped_runs {
             map.clear();
         }
     }
 
     pub fn set_font_size(&mut self, font_size: f32) {
         self.font_size = font_size;
-        self.clear_shaped_clusters();
+        self.clear_shaped_runs();
         self.cell_width = Self::measure_cell_width(&self.normal_font, font_size);
+    }
+
+    /// With ligatures off, every cell is drawn on its own, and a cell holding
+    /// a single character skips shaping, as before lines were shaped.
+    pub fn set_ligatures(&mut self, ligatures: bool) {
+        self.ligatures = ligatures;
     }
 
     pub fn cell_width(&self) -> f32 {
@@ -799,76 +829,6 @@ impl TerminalRenderer {
         self.indices.clear();
     }
 
-    pub fn add_glyph(
-        &mut self,
-        queue: &Queue,
-        pos: [f32; 2],
-        screen_size: [f32; 2],
-        glyph: char,
-        color: Color,
-        bold: bool,
-    ) {
-        let color = color.inner();
-
-        let mut cluster = [0; 4];
-        let variant = self.text_font_variant_for_cluster(glyph.encode_utf8(&mut cluster), bold);
-        let Some(glyph) = self.get_or_create_glyph(queue, variant, glyph) else {
-            return;
-        };
-
-        let variant = match glyph.content {
-            Content::Color => GLYPH_VARIANT_IMAGE,
-            _ => GLYPH_VARIANT_GLYPH,
-        };
-
-        let ydt = self.font_size / 4.0;
-
-        let x0 = (pos[0] + glyph.placement.left as f32).round();
-        let y0 = ((pos[1] - ydt) - glyph.placement.top as f32).round();
-        let x1 = x0 + glyph.placement.width as f32;
-        let y1 = y0 + glyph.placement.height as f32;
-
-        let to_ndc = |x: f32, y: f32| -> [f32; 2] {
-            [
-                (x / screen_size[0]) * 2.0 - 1.0,
-                1.0 - (y / screen_size[1]) * 2.0,
-            ]
-        };
-
-        let tl = to_ndc(x0, y0);
-        let tr = to_ndc(x1, y0);
-        let bl = to_ndc(x0, y1);
-        let br = to_ndc(x1, y1);
-
-        let idx = self.vertices.len() as u32;
-        self.vertices.push(Vertex {
-            pos: tl,
-            uv: [glyph.uv_min[0], glyph.uv_min[1]],
-            color,
-            variant,
-        });
-        self.vertices.push(Vertex {
-            pos: tr,
-            uv: [glyph.uv_max[0], glyph.uv_min[1]],
-            color,
-            variant,
-        });
-        self.vertices.push(Vertex {
-            pos: bl,
-            uv: [glyph.uv_min[0], glyph.uv_max[1]],
-            color,
-            variant,
-        });
-        self.vertices.push(Vertex {
-            pos: br,
-            uv: [glyph.uv_max[0], glyph.uv_max[1]],
-            color,
-            variant,
-        });
-        self.indices
-            .extend_from_slice(&[idx, idx + 1, idx + 2, idx + 1, idx + 2, idx + 3]);
-    }
-
     fn add_glyph_id(
         &mut self,
         queue: &Queue,
@@ -937,42 +897,97 @@ impl TerminalRenderer {
             .extend_from_slice(&[idx, idx + 1, idx + 2, idx + 1, idx + 2, idx + 3]);
     }
 
-    pub fn add_cluster(
+    /// Queues one cell's text, drawn from `pos` (the cell's bottom left).
+    ///
+    /// Neighbouring cells in the same face are shaped together, so a font's
+    /// ligatures and contextual alternates join them. A run ends at a blank
+    /// cell, where the face changes, and at [`Self::end_line`], which must
+    /// follow the last cell of every line. Each glyph is drawn from the cell
+    /// its cluster starts in, keeping the grid even where the font's advance
+    /// is not a whole number of pixels.
+    pub fn push_cell(
         &mut self,
         queue: &Queue,
         pos: [f32; 2],
         screen_size: [f32; 2],
-        cluster: &str,
+        text: &str,
         color: Color,
         bold: bool,
     ) {
-        let shaped = match self.shaped_clusters[usize::from(bold)].get(cluster) {
-            Some(shaped) => shaped.clone(),
-            None => {
-                let shaped = self.shape_cluster(cluster, bold);
-                let cache = &mut self.shaped_clusters[usize::from(bold)];
-                if cache.len() >= Self::MAX_SHAPED_CLUSTERS {
-                    cache.clear();
-                }
-                cache.insert(cluster.into(), shaped.clone());
-                shaped
-            }
-        };
-        for (id, x, y) in shaped.glyphs {
-            self.add_glyph_id(
-                queue,
-                [pos[0] + x, pos[1] + y],
-                screen_size,
-                id,
-                shaped.variant,
-                color,
-            );
+        // Ligatures don't span spaces, and splitting there makes runs words,
+        // which recur from frame to frame and line to line.
+        if text.is_empty() || text == " " {
+            self.end_line(queue, screen_size);
+            return;
         }
+        let variant = self.text_font_variant_for_cluster(text, bold);
+        if !self.ligatures {
+            self.end_line(queue, screen_size);
+            let mut chars = text.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                let id = self.font(variant).charmap().map(ch);
+                self.add_glyph_id(queue, pos, screen_size, id, variant, color);
+                return;
+            }
+        }
+        if self.run.variant != Some(variant) || self.run.y != pos[1] {
+            self.end_line(queue, screen_size);
+            self.run.variant = Some(variant);
+            self.run.y = pos[1];
+        }
+        self.run.cells.push(RunCell {
+            offset: self.run.text.len() as u32,
+            x: pos[0],
+            color,
+        });
+        self.run.text.push_str(text);
     }
 
-    fn shape_cluster(&mut self, cluster: &str, bold: bool) -> ShapedCluster {
-        profile_scope!("glyph.shape_cluster");
-        let variant = self.text_font_variant_for_cluster(cluster, bold);
+    /// Draws the cells queued since the last run ended.
+    pub fn end_line(&mut self, queue: &Queue, screen_size: [f32; 2]) {
+        let Some(variant) = self.run.variant.take() else {
+            return;
+        };
+        let y = self.run.y;
+        let mut text = mem::take(&mut self.run.text);
+        let mut cells = mem::take(&mut self.run.cells);
+        let glyphs = self.shaped_run(variant, &text);
+        for glyph in glyphs.iter() {
+            let cell = cells.partition_point(|cell| cell.offset <= glyph.offset);
+            let cell = cells[cell.saturating_sub(1)];
+            self.add_glyph_id(
+                queue,
+                [cell.x + glyph.x, y + glyph.y],
+                screen_size,
+                glyph.id,
+                variant,
+                cell.color,
+            );
+        }
+        // Hand the buffers back for the next run.
+        text.clear();
+        cells.clear();
+        self.run.text = text;
+        self.run.cells = cells;
+    }
+
+    fn shaped_run(&mut self, variant: FontVariant, text: &str) -> Arc<[ShapedGlyph]> {
+        let cache = &self.shaped_runs[variant as usize];
+        if let Some(glyphs) = cache.get(text) {
+            profile_count!("glyph.shape_cache_hit");
+            return glyphs.clone();
+        }
+        let glyphs: Arc<[ShapedGlyph]> = self.shape_run(variant, text).into();
+        let cache = &mut self.shaped_runs[variant as usize];
+        if cache.len() >= Self::MAX_SHAPED_RUNS {
+            cache.clear();
+        }
+        cache.insert(text.into(), glyphs.clone());
+        glyphs
+    }
+
+    fn shape_run(&mut self, variant: FontVariant, text: &str) -> Vec<ShapedGlyph> {
+        profile_scope!("glyph.shape_run");
         let font_size = self.font_size_for_variant(variant);
         // Field by field rather than `self.font()`, so the shape context can
         // be borrowed mutably alongside.
@@ -983,24 +998,35 @@ impl TerminalRenderer {
             FontVariant::Icon => &self.icon_font,
             FontVariant::Emoji => &self.emoji_font,
         };
-
-        let mut shaper = self
-            .shape_context
-            .builder(font.as_ref())
-            .direction(Direction::LeftToRight)
-            .size(font_size)
-            .build();
-
-        shaper.add_str(cluster);
-
-        let mut glyphs = SmallVec::new();
-        shaper.shape_with(|cluster| {
-            for glyph in cluster.glyphs {
-                glyphs.push((glyph.id, glyph.x, glyph.y));
-            }
-        });
-        ShapedCluster { variant, glyphs }
+        shape(&mut self.shape_context, font, font_size, text)
     }
+}
+
+/// Shapes `text` in `font`, with each glyph's offset measured from the start
+/// of its cluster rather than of the text: glyphs are drawn from the cell the
+/// cluster starts in.
+fn shape(context: &mut ShapeContext, font: &Font, font_size: f32, text: &str) -> Vec<ShapedGlyph> {
+    let mut shaper = context
+        .builder(font.as_ref())
+        .direction(Direction::LeftToRight)
+        .size(font_size)
+        .build();
+    shaper.add_str(text);
+
+    let mut glyphs = Vec::new();
+    shaper.shape_with(|cluster| {
+        let mut pen = 0.0;
+        for glyph in cluster.glyphs {
+            glyphs.push(ShapedGlyph {
+                offset: cluster.source.start,
+                id: glyph.id,
+                x: pen + glyph.x,
+                y: glyph.y,
+            });
+            pen += glyph.advance;
+        }
+    });
+    glyphs
 }
 
 #[cfg(test)]
@@ -1041,6 +1067,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn runs_shape_ligatures_and_keep_one_cluster_per_cell() {
+        // The bundled JetBrains Mono joins `->` and `!=` with contextual
+        // alternates: each character keeps its own cell, drawn differently
+        // beside its neighbour than alone.
+        let font = Font::from_data(TerminalRenderer::ICON_FONT, 0).unwrap();
+        let mut context = ShapeContext::new();
+        let mut shape = |text: &str| shape(&mut context, &font, 24.0, text);
+        for (pair, first, second) in [("->", "-", ">"), ("!=", "!", "=")] {
+            let joined = shape(pair);
+            let alone = [shape(first)[0].id, shape(second)[0].id];
+            assert_eq!(
+                joined.iter().map(|glyph| glyph.offset).collect::<Vec<_>>(),
+                [0, 1],
+                "{pair} must map back to its two cells"
+            );
+            assert_ne!(
+                [joined[0].id, joined[1].id],
+                alone,
+                "{pair} should be drawn as a ligature"
+            );
+        }
+        // A cluster of several characters starts where its first one does.
+        let offsets: Vec<u32> = shape("ae\u{301}x").iter().map(|glyph| glyph.offset).collect();
+        assert_eq!(offsets.first(), Some(&0));
+        assert_eq!(offsets.last(), Some(&4));
+        assert!(!offsets.contains(&2), "{offsets:?}");
     }
 
     #[test]

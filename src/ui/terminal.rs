@@ -259,7 +259,11 @@ impl Terminal {
                 pyonji.font_size,
                 pyonji.font_size * pyonji.line_height,
             )
-            .ok();
+            .ok()
+            .map(|mut renderer| {
+                renderer.set_ligatures(pyonji.ligatures);
+                renderer
+            });
         }
 
         let font_size = pyonji.read(cx).font_size;

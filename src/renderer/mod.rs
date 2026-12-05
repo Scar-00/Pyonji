@@ -5,6 +5,7 @@ pub use glyph::{prewarm_system_fonts, resolve_family, TerminalRenderer, DEFAULT_
 
 use anyhow::Result;
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use vt100::Screen;
 use wgpu::{
     CommandEncoderDescriptor, Device, LoadOp, Operations, Queue, RenderPassColorAttachment,
@@ -162,6 +163,11 @@ impl Renderer {
         self.terminal_renderer.set_font_family(font_family);
     }
 
+    /// Whether the font's ligatures join neighbouring cells.
+    pub fn set_ligatures(&mut self, ligatures: bool) {
+        self.terminal_renderer.set_ligatures(ligatures);
+    }
+
     /// One column's width in pixels, measured from the grid's font.
     pub fn cell_width(&self) -> f32 {
         self.terminal_renderer.cell_width()
@@ -189,8 +195,6 @@ impl Renderer {
             (cell_width * 2.0) / size[0] as f32,
             (self.line_height * 2.0) / size[1] as f32,
         ];
-        //  TODO(K): paraellize this -- maybe this will allow proper line shaping without having a
-        //  performance impact
         let build_cells = Stamp::now();
         for pane in panes {
             if pane.geometry.cols == 0 || pane.geometry.rows == 0 {
@@ -246,46 +250,20 @@ impl Renderer {
                         fg_color
                     };
                     let fg_color = fade(fg_color, Color::rgb(0, 0, 0), chrome.dim);
-                    let contents = cell.contents();
-                    let bold = cell.bold();
-                    #[allow(clippy::if_not_else)]
-                    if contents.is_ascii() {
-                        for ch in contents.chars() {
-                            self.terminal_renderer.add_glyph(
-                                &self.queue,
-                                [x, y],
-                                screen_size,
-                                ch,
-                                fg_color,
-                                bold,
-                            );
-                        }
-                    } else {
-                        for cluster in contents.graphemes(true) {
-                            if cluster.len() != 1 {
-                                self.terminal_renderer.add_cluster(
-                                    &self.queue,
-                                    [x, y],
-                                    screen_size,
-                                    cluster,
-                                    fg_color,
-                                    bold,
-                                );
-                            } else {
-                                for ch in cluster.chars() {
-                                    self.terminal_renderer.add_glyph(
-                                        &self.queue,
-                                        [x, y],
-                                        screen_size,
-                                        ch,
-                                        fg_color,
-                                        bold,
-                                    );
-                                }
-                            }
-                        }
+                    // The second half of a wide character has no text of its
+                    // own; skipping it keeps the run going past it.
+                    if !cell.is_wide_continuation() {
+                        self.terminal_renderer.push_cell(
+                            &self.queue,
+                            [x, y],
+                            screen_size,
+                            cell.contents(),
+                            fg_color,
+                            cell.bold(),
+                        );
                     }
                 }
+                self.terminal_renderer.end_line(&self.queue, screen_size);
             }
 
             // Unfocused panes keep a hollow block where their cursor is, so
@@ -472,7 +450,14 @@ impl Renderer {
         let size = [screen_size[0] as u32, screen_size[1] as u32];
         let x = cell_width * (f32::from(preedit.geometry.x) + f32::from(preedit.col));
         let y = self.line_height * (f32::from(preedit.geometry.y) + f32::from(preedit.row) + 1.0);
-        let width_cols = preedit.text.graphemes(true).count().max(1);
+        // Wide characters (Hangul, kana, hanzi) take two columns, as they
+        // will once committed to the grid.
+        let widths: Vec<(&str, usize)> = preedit
+            .text
+            .graphemes(true)
+            .map(|cluster| (cluster, UnicodeWidthStr::width(cluster).max(1)))
+            .collect();
+        let width_cols = widths.iter().map(|(_, width)| width).sum::<usize>().max(1);
         let width = (cell_width * width_cols as f32 / size[0].max(1) as f32) * 2.0;
         let height = (self.line_height * 2.0) / size[1].max(1) as f32;
         let [bg_x, bg_y] = self.ndc([x, y], size);
@@ -480,9 +465,11 @@ impl Renderer {
         self.background_renderer
             .add_rect(bg_x, bg_y, width, height, [129, 134, 153, 235]); //[0.22, 0.24, 0.32, 0.92]
 
-        for (col, cluster) in preedit.text.graphemes(true).enumerate() {
+        let mut col = 0;
+        for (cluster, width) in widths {
             let pos = [x + cell_width * col as f32, y];
-            self.terminal_renderer.add_cluster(
+            col += width;
+            self.terminal_renderer.push_cell(
                 &self.queue,
                 pos,
                 screen_size,
@@ -491,6 +478,7 @@ impl Renderer {
                 false,
             );
         }
+        self.terminal_renderer.end_line(&self.queue, screen_size);
     }
 }
 

@@ -173,6 +173,8 @@ struct Pyonji {
     text_family: Option<config::TextFamily>,
     font_size: f32,
     line_height: f32,
+    /// Whether the grid's font may join neighbouring cells into ligatures.
+    ligatures: bool,
     default_cwd: Option<PathBuf>,
     ssh_sessions: Vec<SshConnection>,
     registered_callbacks: Vec<LuaAction>,
@@ -247,6 +249,7 @@ impl Pyonji {
             text_family: None,
             font_size: 38.0,
             line_height: 1.1,
+            ligatures: true,
             default_cwd: None,
             ssh_sessions: vec![],
             registered_callbacks: vec![],

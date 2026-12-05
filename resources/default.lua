@@ -14,6 +14,7 @@
 ---@field font_family ?Value<string> An installed font family for the grid.
 ---@field font_size ?Value<number> Grid font size in points.
 ---@field line_height ?Value<number> Line height as a multiple of font_size.
+---@field ligatures ?Value<boolean> Join character sequences like -> into the font's ligatures (default true).
 ---@field status_height ?Value<number> Status bar height as a multiple of line_height (default 1.0).
 ---@field fullscreen ?Value<boolean> Start in fullscreen.
 ---@field default_cwd ?Value<string> Directory new sessions start in.
@@ -24,6 +25,7 @@
 ---@field font_size number Grid font size in points.
 ---@field line_height number Grid line height as a multiple of font_size.
 ---@field font_family ?string Grid font family, if one is set.
+---@field ligatures boolean Whether the grid's font joins ligatures.
 ---@field rows integer Rows in the grid.
 ---@field cols integer Columns in the grid.
 ---@field active_session ?integer Session id of the focused pane.
@@ -67,6 +69,8 @@ py:config({
     -- font_family = "Iosevka",
     font_size = 24,
     line_height = 1.1,
+    -- Join sequences like -> and != when the font has ligatures for them.
+    ligatures = true,
     fullscreen = false,
     default_cwd = nil,
     ssh_sessions = {

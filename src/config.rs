@@ -139,6 +139,7 @@ impl LuaUserData for LuaProxy {
             }
             let font_family: Option<Option<String>> =
                 config_option_value(lua, &table, "font_family");
+            let ligatures: Option<bool> = config_value(lua, &table, "ligatures");
             let default_cwd: Option<Option<String>> =
                 config_option_value(lua, &table, "default_cwd");
             let ssh_sessions = util::collect_ssh_sessions(lua, &table);
@@ -151,6 +152,9 @@ impl LuaUserData for LuaProxy {
             }
             if let Some(family) = font_family {
                 this.py.font_family = family;
+            }
+            if let Some(ligatures) = ligatures {
+                this.py.ligatures = ligatures;
             }
             if let Some(cwd) = default_cwd {
                 this.py.default_cwd = cwd.map(PathBuf::from);
@@ -170,6 +174,7 @@ impl LuaUserData for LuaProxy {
                 };
                 renderer
                     .set_font_metrics(this.py.font_size, this.py.font_size * this.py.line_height);
+                renderer.set_ligatures(this.py.ligatures);
                 renderer.evict_glyphs();
             });
             // From the REPL or a keybinding, nothing reloads the file after.
@@ -470,6 +475,7 @@ impl LuaUserData for LuaProxy {
         fields.add_field_method_get("font_size", |_, this| Ok(this.py.font_size));
         fields.add_field_method_get("line_height", |_, this| Ok(this.py.line_height));
         fields.add_field_method_get("font_family", |_, this| Ok(this.py.font_family.clone()));
+        fields.add_field_method_get("ligatures", |_, this| Ok(this.py.ligatures));
         fields.add_field_method_get("default_cwd", |_, this| {
             Ok(this
                 .py

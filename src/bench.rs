@@ -22,7 +22,7 @@ use futures::executor::block_on;
 use wgpu::{
     Device, DeviceDescriptor, Extent3d, Instance, InstanceDescriptor, PollType, PowerPreference,
     Queue, RequestAdapterOptions, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureUsages, TextureViewDescriptor,
+    TextureUsages, TextureView, TextureViewDescriptor,
 };
 
 use crate::{
@@ -179,6 +179,26 @@ fn workloads() -> Vec<Workload> {
         bytes,
     });
 
+    // Source code dense in sequences that fonts with programming ligatures
+    // join: arrows, comparisons, paths, comments.
+    let mut bytes = Vec::new();
+    let lines = [
+        "    if a != b && c >= d || e <= f { return x->y; }",
+        "    let f = |x| x => x == 0 ? none : some(x); // check ===",
+        "    std::collections::HashMap::<K, V>::new() |> map(|v| v ++ w)",
+        "    while (i <= n && !done) { i += 1; j -= 1; k *= 2; } /* ... */",
+        "fn main() -> Result<(), Box<dyn Error>> { www::run()?; Ok(()) }",
+        "    <!-- html --> <=> ::: <<= >>= ..= ... ### !!",
+    ];
+    while bytes.len() < TARGET_BYTES {
+        let line = lines[rng.below(lines.len() as u64) as usize];
+        let _ = write!(StrBuf(&mut bytes), "{line} {}\r\n", rng.below(1000));
+    }
+    out.push(Workload {
+        name: "code",
+        bytes,
+    });
+
     out
 }
 
@@ -324,8 +344,41 @@ fn headless_device() -> Option<(Device, Queue, String)> {
     Some((device, queue, format!("{} ({:?})", info.name, info.backend)))
 }
 
+/// Installed with Windows Terminal; joins `->`, `!=`, `::` and the like
+/// through contextual alternates.
+const LIGATURE_FAMILY: &str = "Cascadia Code";
+
+const CHROME: Chrome<'static> = Chrome {
+    divider: [80, 80, 80, 255],
+    divider_active: [160, 160, 160, 255],
+    cursor: [255, 255, 255, 255],
+    active_dividers: &[],
+    dim: 0.0,
+};
+
+fn render_target(device: &Device, size: [u32; 2], format: TextureFormat) -> TextureView {
+    device
+        .create_texture(&TextureDescriptor {
+            label: Some("bench target"),
+            size: Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&TextureViewDescriptor::default())
+}
+
 struct Scenario {
     name: &'static str,
+    /// The installed family to draw in, or the platform default.
+    font: Option<&'static str>,
     size: [u32; 2],
     font_size: f32,
     panes: u16,
@@ -342,15 +395,15 @@ fn bench_render() {
         return;
     };
     println!("\nadapter: {adapter}");
-    let family = resolve_family(None);
-    println!("font: {family}");
+    println!("font: {}", resolve_family(None));
     let workloads = workloads();
     let format = TextureFormat::Bgra8Unorm;
     const FRAMES: usize = 200;
 
     let scenarios = [
         Scenario {
-            name: "720p 38px (default)",
+            font: None,
+            name:"720p 38px (default)",
             size: [1280, 720],
             font_size: 38.0,
             panes: 1,
@@ -358,7 +411,8 @@ fn bench_render() {
             workload: 1,
         },
         Scenario {
-            name: "1440p 16px",
+            font: None,
+            name:"1440p 16px",
             size: [2560, 1440],
             font_size: 16.0,
             panes: 1,
@@ -366,7 +420,8 @@ fn bench_render() {
             workload: 1,
         },
         Scenario {
-            name: "1440p 16px truecolor",
+            font: None,
+            name:"1440p 16px truecolor",
             size: [2560, 1440],
             font_size: 16.0,
             panes: 1,
@@ -374,7 +429,8 @@ fn bench_render() {
             workload: 2,
         },
         Scenario {
-            name: "1440p 16px unicode",
+            font: None,
+            name:"1440p 16px unicode",
             size: [2560, 1440],
             font_size: 16.0,
             panes: 1,
@@ -382,7 +438,8 @@ fn bench_render() {
             workload: 3,
         },
         Scenario {
-            name: "1440p 16px selected",
+            font: None,
+            name:"1440p 16px selected",
             size: [2560, 1440],
             font_size: 16.0,
             panes: 1,
@@ -390,7 +447,8 @@ fn bench_render() {
             workload: 1,
         },
         Scenario {
-            name: "1440p 16px 4 panes",
+            font: None,
+            name:"1440p 16px 4 panes",
             size: [2560, 1440],
             font_size: 16.0,
             panes: 4,
@@ -398,12 +456,31 @@ fn bench_render() {
             workload: 1,
         },
         Scenario {
-            name: "4k 14px",
+            font: None,
+            name:"4k 14px",
             size: [3840, 2160],
             font_size: 14.0,
             panes: 1,
             select_all: false,
             workload: 1,
+        },
+        Scenario {
+            font: None,
+            name: "1440p 16px code",
+            size: [2560, 1440],
+            font_size: 16.0,
+            panes: 1,
+            select_all: false,
+            workload: 5,
+        },
+        Scenario {
+            font: Some(LIGATURE_FAMILY),
+            name: "1440p 16px code lig",
+            size: [2560, 1440],
+            font_size: 16.0,
+            panes: 1,
+            select_all: false,
+            workload: 5,
         },
     ];
 
@@ -415,7 +492,7 @@ fn bench_render() {
         let _ = profiling::take_window();
         let line_height = scenario.font_size * 1.1;
         let mut renderer =
-            Renderer::new(queue.clone(), device.clone(), format, &family, scenario.font_size, line_height)
+            Renderer::new(queue.clone(), device.clone(), format, &resolve_family(scenario.font), scenario.font_size, line_height)
                 .expect("renderer");
         let cell_width = renderer.cell_width();
         let total_cols = ((scenario.size[0] as f32 / cell_width) as u16).max(1);
@@ -474,28 +551,8 @@ fn bench_render() {
             })
             .collect();
 
-        let texture = device.create_texture(&TextureDescriptor {
-            label: Some("bench target"),
-            size: Extent3d {
-                width: scenario.size[0],
-                height: scenario.size[1],
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format,
-            usage: TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&TextureViewDescriptor::default());
-        let chrome = Chrome {
-            divider: [80, 80, 80, 255],
-            divider_active: [160, 160, 160, 255],
-            cursor: [255, 255, 255, 255],
-            active_dividers: &[],
-            dim: 0.0,
-        };
+        let view = render_target(&device, scenario.size, format);
+        let chrome = CHROME;
         let wait = || {
             let _ = device.poll(PollType::wait_indefinitely());
         };
@@ -539,5 +596,97 @@ fn bench_render() {
         );
         let _ = cpu.max;
         dump_profile(scenario.name);
+    }
+}
+
+/// Frames while output scrolls: `LINES_PER_FRAME` new lines arrive before
+/// each one, so most rows on screen are text the renderer has not drawn
+/// before and nothing it caches per line can be reused for them.
+#[test]
+#[ignore = "benchmark: run with --ignored --features profiling"]
+fn bench_render_scrolling() {
+    const LINES_PER_FRAME: usize = 8;
+    const FRAMES: usize = 300;
+    let Some((device, queue, adapter)) = headless_device() else {
+        println!("no GPU adapter available, skipping");
+        return;
+    };
+    println!("\nadapter: {adapter}");
+    let size = [2560, 1440];
+    let font_size = 16.0;
+    let line_height = font_size * 1.1;
+    let format = TextureFormat::Bgra8Unorm;
+    let view = render_target(&device, size, format);
+    let workloads = workloads();
+    let cursor = CursorState::Block;
+
+    println!(
+        "\n{:<24} {:>9} {:>10} {:>10} {:>10} {:>10}",
+        "scrolling 8 lines/frame", "grid", "cpu mean", "cpu p50", "cpu p99", "cpu max"
+    );
+    for (name, font, workload, ligatures) in [
+        ("1440p 16px build", None, 1, true),
+        ("1440p 16px build no lig", None, 1, false),
+        ("1440p 16px unicode", None, 3, true),
+        ("1440p 16px code", None, 5, true),
+        ("1440p 16px code lig", Some(LIGATURE_FAMILY), 5, true),
+        ("1440p 16px code lig off", Some(LIGATURE_FAMILY), 5, false),
+    ] {
+        let mut renderer = Renderer::new(
+            queue.clone(),
+            device.clone(),
+            format,
+            &resolve_family(font),
+            font_size,
+            line_height,
+        )
+        .expect("renderer");
+        renderer.set_ligatures(ligatures);
+        let cols = ((size[0] as f32 / renderer.cell_width()) as u16).max(1);
+        let rows = ((size[1] as f32 / line_height) as u16).max(1);
+        let geometry = PaneGeometry { x: 0, y: 0, cols, rows };
+        let mut vt = parser(rows, cols);
+        let mut lines = workloads[workload].bytes.split_inclusive(|&b| b == b'\n');
+        let mut render = |vt: &vt100::Parser| {
+            let pane = Pane {
+                screen: vt.screen(),
+                cursor_style: &cursor,
+                geometry,
+                is_active: true,
+                selection: None,
+            };
+            renderer.render(&view, &[pane], &[], None, CHROME, size).unwrap();
+        };
+
+        // Fill the screen and warm the glyph atlas first, so the timed frames
+        // measure new lines rather than first rasterization.
+        for line in lines.by_ref().take(usize::from(rows)) {
+            vt.process(line);
+        }
+        render(&vt);
+        let _ = device.poll(PollType::wait_indefinitely());
+        let _ = profiling::take_window();
+
+        let mut cpu = Vec::with_capacity(FRAMES);
+        for _ in 0..FRAMES {
+            for line in lines.by_ref().take(LINES_PER_FRAME) {
+                vt.process(line);
+            }
+            let start = Instant::now();
+            render(&vt);
+            cpu.push(start.elapsed());
+            let _ = device.poll(PollType::wait_indefinitely());
+        }
+        let s = stats(&mut cpu);
+        println!(
+            "{:<24} {:>9} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?}",
+            name,
+            format!("{cols}x{rows}"),
+            s.mean,
+            s.p50,
+            s.p99,
+            s.max,
+        );
+        dump_profile(name);
     }
 }

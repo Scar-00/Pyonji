@@ -37,6 +37,11 @@ A terminal emulator whose grid is drawn on the GPU, configured from Lua.
   Windows, Menlo on macOS, DejaVu Sans Mono or Noto Sans Mono on Linux. CJK
   falls back to an installed CJK family. Only Nerd Font icons and Noto Emoji,
   for monochrome emoji in the terminal foreground colour, are bundled.
+- **Ligatures.** Each line is shaped in runs of neighbouring cells, split at
+  blanks and where the face changes, so fonts with programming ligatures
+  (Cascadia Code, Fira Code, JetBrains Mono) join `->`, `!=` and the like.
+  Every glyph stays in the cell its text came from. `ligatures = false`
+  draws each cell on its own.
 
 There is no image protocol (sixel, iTerm inline images) and no session
 multiplexer.
@@ -116,6 +121,7 @@ py:config({
     font_family = "Iosevka", -- an installed family; nil for the platform's monospace
     font_size = 24,
     line_height = 1.1,      -- a multiple of font_size
+    ligatures = true,       -- join -> != and the like, if the font has ligatures
     fullscreen = false,
     default_cwd = nil,
     editor = "nvim",        -- typed into a session when the opener picks a file
