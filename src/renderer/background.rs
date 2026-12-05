@@ -40,7 +40,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Vertex {
+pub struct Vertex {
     pos: [f32; 2],
     color: [u8; 4],
 }
@@ -172,21 +172,41 @@ impl BackgroundRenderer {
     }
 
     pub fn add_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
-        let idx = self.vertices.len() as u32;
-        self.vertices.push(Vertex { pos: [x, y], color });
-        self.vertices.push(Vertex {
-            pos: [x + w, y],
-            color,
-        });
-        self.vertices.push(Vertex {
-            pos: [x, y + h],
-            color,
-        });
-        self.vertices.push(Vertex {
-            pos: [x + w, y + h],
-            color,
-        });
-        self.indices
-            .extend_from_slice(&[idx, idx + 1, idx + 2, idx + 1, idx + 2, idx + 3]);
+        let first = self.vertices.len();
+        push_rect(&mut self.vertices, x, y, w, h, color);
+        push_quad_indices(&mut self.indices, first, self.vertices.len());
+    }
+
+    /// Queues rectangles built elsewhere with [`push_rect`].
+    pub fn extend(&mut self, vertices: &[Vertex]) {
+        let first = self.vertices.len();
+        self.vertices.extend_from_slice(vertices);
+        push_quad_indices(&mut self.indices, first, self.vertices.len());
+    }
+}
+
+/// A rectangle's four vertices, for [`BackgroundRenderer::extend`]. `x`, `y`
+/// is its bottom left in NDC.
+pub fn push_rect(
+    vertices: &mut impl Extend<Vertex>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [u8; 4],
+) {
+    vertices.extend([
+        Vertex { pos: [x, y], color },
+        Vertex { pos: [x + w, y], color },
+        Vertex { pos: [x, y + h], color },
+        Vertex { pos: [x + w, y + h], color },
+    ]);
+}
+
+/// Indices for the quads whose vertices run from `first` to `end`, four to a
+/// quad as both renderers lay them out.
+pub(super) fn push_quad_indices(indices: &mut Vec<u32>, first: usize, end: usize) {
+    for idx in (first as u32..end as u32).step_by(4) {
+        indices.extend_from_slice(&[idx, idx + 1, idx + 2, idx + 1, idx + 2, idx + 3]);
     }
 }

@@ -64,6 +64,8 @@ rust-embed = "8.11.0"
 chrono = "0.4.45"
 async-lsp = { version = "0.2.4", features = ["async-io"] }
 tower = "0.5.3"
+rayon = "1.12"
+bumpalo = { version = "3.20", features = ["collections"] }
 which = "8.0.6"
 
 [target.'cfg(windows)'.dependencies]

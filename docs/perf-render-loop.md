@@ -59,3 +59,42 @@ upload.
 - `build_cells` is still about 60% of a frame, now spent on cells that do
   draw. Rebuilding only the rows that changed since the last frame would
   make unchanged frames nearly free.
+
+## Parallel row building
+
+Rows are split into about one block per thread across all panes and built
+with rayon. Each block reads the glyph caches through `GlyphCaches`, a
+read-only view without GPU objects; what the caches lack (unshaped runs,
+glyphs not in the atlas) is recorded where it fell and drawn on the render
+thread when the block is merged, so blending order is unchanged. Grids under
+4096 cells stay on one thread.
+
+Building into fresh `Vec`s cost 140–320 extra heap allocations a frame, so
+blocks build into arenas instead: one `bumpalo::Bump` per block plus one for
+the frame, all reset after submit. Blocks hand back plain slices, which can
+cross threads. Once the arenas have grown to a frame's size, frames
+allocate no more than before.
+
+Pixel-identical to the single-threaded loop on the first three frames of
+each test scene (cold caches, warm caches, after an arena reset).
+
+Ryzen 5 1600X (12 threads), GTX 1060. Median over three alternating rounds;
+`allocs` is heap allocations per frame, counted by a global allocator in the
+bench. The 65 left are wgpu's (encoder, pass, submit) and the profiler's.
+
+| bench | scenario | single-threaded | parallel, `Vec`s | parallel, arenas | allocs (single / `Vec`s / arenas) |
+|---|---|---:|---:|---:|---|
+| static | 720p 38px (one thread) | 0.28 ms | 0.28 ms | 0.27 ms | 65 / 85 / 65 |
+| static | 1440p 16px build log | 1.13 ms | 0.51 ms | 0.42 ms | 65 / 235 / 65 |
+| static | 1440p 16px truecolor | 1.61 ms | 0.63 ms | 0.58 ms | 65 / 217 / 65 |
+| static | 1440p 16px unicode | 1.00 ms | 0.46 ms | 0.36 ms | 65 / 207 / 65 |
+| static | 1440p 16px all selected | 3.16 ms | 1.65 ms | 1.32 ms | 79 / 389 / 79 |
+| static | 1440p 16px 4 panes | 2.15 ms | 0.84 ms | 0.78 ms | 72 / 284 / 72 |
+| static | 4k 14px | 1.96 ms | 0.79 ms | 0.70 ms | 65 / 271 / 65 |
+| static | 1440p 16px code, Cascadia Code | 1.07 ms | 0.58 ms | 0.45 ms | 65 / 227 / 65 |
+| scrolling | 1440p 16px build log | 0.91 ms | 0.54 ms | 0.47 ms | 106 / 319 / 107 |
+| scrolling | 1440p 16px code, Cascadia Code | 1.29 ms | 0.56 ms | 0.48 ms | 73 / 249 / 74 |
+
+Parallel building with arenas takes 50–65% off a 1440p or 4K frame. The
+fractional allocation left over (0.1–0.2 a frame) is an arena growing in
+the first frames.

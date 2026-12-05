@@ -12,9 +12,11 @@
 //! the profiler table the probes gathered, which breaks frames down further.
 
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
     fmt::{self, Write as _},
     hint::black_box,
     num::NonZero,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -30,6 +32,41 @@ use crate::{
     renderer::{Chrome, Pane, Renderer, resolve_family},
     terminal::{CursorState, PaneGeometry, Selection, cursor_style_in},
 };
+
+/// Counts heap allocations on every thread, so benchmarks can report how
+/// many a frame makes. Profiler probes allocate too, now and then.
+struct CountingAllocator;
+
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: forwards every call to the system allocator unchanged.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+
+fn allocations() -> u64 {
+    ALLOCATIONS.load(Ordering::Relaxed)
+}
 
 /// What a PTY reader hands the UI thread at most at once.
 const CHUNK: usize = 8192;
@@ -485,8 +522,8 @@ fn bench_render() {
     ];
 
     println!(
-        "\n{:<22} {:>9} {:>7} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
-        "scenario", "grid", "cells", "cold", "cpu mean", "cpu p50", "cpu p99", "+gpu mean", "+gpu p99"
+        "\n{:<22} {:>9} {:>7} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>8}",
+        "scenario", "grid", "cells", "cold", "cpu mean", "cpu p50", "cpu p99", "+gpu mean", "+gpu p99", "allocs"
     );
     for scenario in &scenarios {
         let _ = profiling::take_window();
@@ -567,12 +604,15 @@ fn bench_render() {
 
         let mut cpu = Vec::with_capacity(FRAMES);
         let mut with_gpu = Vec::with_capacity(FRAMES);
+        let mut allocs = 0;
         for _ in 0..FRAMES {
+            let before = allocations();
             let start = Instant::now();
             renderer
                 .render(&view, &panes, &[], None, chrome, scenario.size)
                 .unwrap();
             cpu.push(start.elapsed());
+            allocs += allocations() - before;
             wait();
             with_gpu.push(start.elapsed());
         }
@@ -583,7 +623,7 @@ fn bench_render() {
             .map(|g| usize::from(g.rows) * usize::from(g.cols))
             .sum();
         println!(
-            "{:<22} {:>9} {:>7} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?}",
+            "{:<22} {:>9} {:>7} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?} {:>8.1}",
             scenario.name,
             format!("{total_cols}x{total_rows}"),
             cells,
@@ -593,6 +633,7 @@ fn bench_render() {
             cpu.p99,
             gpu.mean,
             gpu.p99,
+            allocs as f64 / FRAMES as f64,
         );
         let _ = cpu.max;
         dump_profile(scenario.name);
@@ -621,8 +662,8 @@ fn bench_render_scrolling() {
     let cursor = CursorState::Block;
 
     println!(
-        "\n{:<24} {:>9} {:>10} {:>10} {:>10} {:>10}",
-        "scrolling 8 lines/frame", "grid", "cpu mean", "cpu p50", "cpu p99", "cpu max"
+        "\n{:<24} {:>9} {:>10} {:>10} {:>10} {:>10} {:>8}",
+        "scrolling 8 lines/frame", "grid", "cpu mean", "cpu p50", "cpu p99", "cpu max", "allocs"
     );
     for (name, font, workload, ligatures) in [
         ("1440p 16px build", None, 1, true),
@@ -668,24 +709,28 @@ fn bench_render_scrolling() {
         let _ = profiling::take_window();
 
         let mut cpu = Vec::with_capacity(FRAMES);
+        let mut allocs = 0;
         for _ in 0..FRAMES {
             for line in lines.by_ref().take(LINES_PER_FRAME) {
                 vt.process(line);
             }
+            let before = allocations();
             let start = Instant::now();
             render(&vt);
             cpu.push(start.elapsed());
+            allocs += allocations() - before;
             let _ = device.poll(PollType::wait_indefinitely());
         }
         let s = stats(&mut cpu);
         println!(
-            "{:<24} {:>9} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?}",
+            "{:<24} {:>9} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?} {:>8.1}",
             name,
             format!("{cols}x{rows}"),
             s.mean,
             s.p50,
             s.p99,
             s.max,
+            allocs as f64 / FRAMES as f64,
         );
         dump_profile(name);
     }

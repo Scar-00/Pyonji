@@ -30,6 +30,12 @@ use wgpu::{
     VertexAttribute, VertexBufferLayout, VertexState, VertexStepMode,
 };
 
+use bumpalo::{
+    collections::{String as BumpString, Vec as BumpVec},
+    Bump,
+};
+
+use super::background::push_quad_indices;
 use crate::renderer::Color;
 
 pub trait VertexData: Sized {
@@ -130,6 +136,15 @@ impl FontVariant {
     const COUNT: usize = 5;
 }
 
+/// Every variant, in declaration order, so `VARIANTS[v as usize] == v`.
+const VARIANTS: [FontVariant; FontVariant::COUNT] = [
+    FontVariant::Normal,
+    FontVariant::Bold,
+    FontVariant::Ime,
+    FontVariant::Icon,
+    FontVariant::Emoji,
+];
+
 type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// A face's bytes, whether embedded, mapped from an installed file, or
@@ -211,12 +226,11 @@ struct RunCell {
 
 /// Neighbouring cells of a line, in one face, waiting to be shaped together
 /// so the font's ligatures and contextual alternates can join them.
-#[derive(Debug, Default)]
-struct LineRun {
+struct LineRun<'a> {
     variant: Option<FontVariant>,
     y: f32,
-    text: String,
-    cells: Vec<RunCell>,
+    text: BumpString<'a>,
+    cells: BumpVec<'a, RunCell>,
 }
 
 pub struct TerminalRenderer {
@@ -258,7 +272,6 @@ pub struct TerminalRenderer {
     /// depend on the font size, so this is cleared with the glyph maps and on
     /// size changes.
     shaped_runs: [AHashMap<Box<str>, Arc<[ShapedGlyph]>>; FontVariant::COUNT],
-    run: LineRun,
     glyph_atlas: BucketedAtlasAllocator,
     image_atlas: AtlasAllocator,
     atlas_size: [f32; 2],
@@ -452,23 +465,6 @@ impl TerminalRenderer {
             FontVariant::Icon => &mut self.icon_glyph_map,
             FontVariant::Emoji => &mut self.emoji_glyph_map,
         }
-    }
-
-    fn text_font_variant_for_cluster(&self, cluster: &str, bold: bool) -> FontVariant {
-        let text_variant = if bold {
-            FontVariant::Bold
-        } else {
-            FontVariant::Normal
-        };
-        Self::font_variant_for_cluster(
-            cluster,
-            &[
-                (text_variant, self.font(text_variant)),
-                (FontVariant::Ime, self.font(FontVariant::Ime)),
-                (FontVariant::Icon, &self.icon_font),
-                (FontVariant::Emoji, &self.emoji_font),
-            ],
-        )
     }
 
     fn font_variant_for_cluster(cluster: &str, fonts: &[(FontVariant, &Font)]) -> FontVariant {
@@ -704,7 +700,6 @@ impl TerminalRenderer {
             icon_glyph_map: Vec::new(),
             emoji_glyph_map: Vec::new(),
             shaped_runs: Default::default(),
-            run: LineRun::default(),
             scale_context: ScaleContext::new(),
             shape_context: ShapeContext::new(),
             normal_font,
@@ -829,132 +824,90 @@ impl TerminalRenderer {
         self.indices.clear();
     }
 
+    /// Draws glyph `id`, rasterizing and uploading it first if it isn't in
+    /// the atlas yet.
     fn add_glyph_id(
         &mut self,
         queue: &Queue,
         pos: [f32; 2],
         screen_size: [f32; 2],
-        glyph: u16,
+        id: u16,
         variant: FontVariant,
         color: Color,
     ) {
-        let color = color.inner();
-
-        let Some(glyph) = self.get_or_create_glyph_id(queue, variant, glyph) else {
+        let Some(glyph) = self.get_or_create_glyph_id(queue, variant, id) else {
             return;
         };
-
-        let variant = match glyph.content {
-            Content::Color => GLYPH_VARIANT_IMAGE,
-            _ => GLYPH_VARIANT_GLYPH,
-        };
-
-        let ydt = self.font_size / 4.0;
-
-        let x0 = (pos[0] + glyph.placement.left as f32).round();
-        let y0 = ((pos[1] - ydt) - glyph.placement.top as f32).round();
-        let x1 = x0 + glyph.placement.width as f32;
-        let y1 = y0 + glyph.placement.height as f32;
-
-        let to_ndc = |x: f32, y: f32| -> [f32; 2] {
-            [
-                (x / screen_size[0]) * 2.0 - 1.0,
-                1.0 - (y / screen_size[1]) * 2.0,
-            ]
-        };
-
-        let tl = to_ndc(x0, y0);
-        let tr = to_ndc(x1, y0);
-        let bl = to_ndc(x0, y1);
-        let br = to_ndc(x1, y1);
-
-        let idx = self.vertices.len() as u32;
-        self.vertices.push(Vertex {
-            pos: tl,
-            uv: [glyph.uv_min[0], glyph.uv_min[1]],
-            color,
-            variant,
-        });
-        self.vertices.push(Vertex {
-            pos: tr,
-            uv: [glyph.uv_max[0], glyph.uv_min[1]],
-            color,
-            variant,
-        });
-        self.vertices.push(Vertex {
-            pos: bl,
-            uv: [glyph.uv_min[0], glyph.uv_max[1]],
-            color,
-            variant,
-        });
-        self.vertices.push(Vertex {
-            pos: br,
-            uv: [glyph.uv_max[0], glyph.uv_max[1]],
-            color,
-            variant,
-        });
-        self.indices
-            .extend_from_slice(&[idx, idx + 1, idx + 2, idx + 1, idx + 2, idx + 3]);
+        push_glyph_quad(&mut self.vertices, &glyph, pos, screen_size, self.font_size, color);
     }
 
-    /// Queues one cell's text, drawn from `pos` (the cell's bottom left).
-    ///
-    /// Neighbouring cells in the same face are shaped together, so a font's
-    /// ligatures and contextual alternates join them. A run ends at a blank
-    /// cell, where the face changes, and at [`Self::end_line`], which must
-    /// follow the last cell of every line. Each glyph is drawn from the cell
-    /// its cluster starts in, keeping the grid even where the font's advance
-    /// is not a whole number of pixels.
-    pub fn push_cell(
-        &mut self,
-        queue: &Queue,
-        pos: [f32; 2],
-        screen_size: [f32; 2],
-        text: &str,
-        color: Color,
-        bold: bool,
-    ) {
-        // Ligatures don't span spaces, and splitting there makes runs words,
-        // which recur from frame to frame and line to line.
-        if text.is_empty() || text == " " {
-            self.end_line(queue, screen_size);
-            return;
+    /// What [`RowBuilder`]s read: the faces and caches, without the GPU
+    /// objects, so any number of threads can share them.
+    pub fn caches(&self) -> GlyphCaches<'_> {
+        let font = |variant| self.font(variant);
+        let map = |variant| self.glyph_map(variant).as_slice();
+        GlyphCaches {
+            fonts: VARIANTS.map(font),
+            glyph_maps: VARIANTS.map(map),
+            shaped_runs: &self.shaped_runs,
+            font_size: self.font_size,
+            ligatures: self.ligatures,
         }
-        let variant = self.text_font_variant_for_cluster(text, bold);
-        if !self.ligatures {
-            self.end_line(queue, screen_size);
-            let mut chars = text.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                let id = self.font(variant).charmap().map(ch);
-                self.add_glyph_id(queue, pos, screen_size, id, variant, color);
-                return;
+    }
+
+    /// Queues a builder's glyphs for the next [`Self::render`], shaping,
+    /// rasterizing and uploading what it found missing from the caches.
+    /// Missing glyphs are drawn where they fell among the others, so glyphs
+    /// that overlap blend in the same order as if nothing had been missing.
+    pub fn append(&mut self, queue: &Queue, chunk: &GlyphChunk<'_>) {
+        profile_count!("glyph.shape_cache_hit", chunk.cache_hits);
+        let GlyphChunk {
+            vertices,
+            pending,
+            screen_size,
+            ..
+        } = *chunk;
+        let mut copied = 0;
+        for &pending in pending {
+            let at = pending.at();
+            self.vertices.extend_from_slice(&vertices[copied..at]);
+            copied = at;
+            match pending {
+                Pending::Glyph {
+                    pos,
+                    id,
+                    variant,
+                    color,
+                    ..
+                } => self.add_glyph_id(queue, pos, screen_size, id, variant, color),
+                Pending::Run {
+                    variant,
+                    y,
+                    text,
+                    cells,
+                    ..
+                } => self.draw_run(queue, variant, y, text, cells, screen_size),
             }
         }
-        if self.run.variant != Some(variant) || self.run.y != pos[1] {
-            self.end_line(queue, screen_size);
-            self.run.variant = Some(variant);
-            self.run.y = pos[1];
-        }
-        self.run.cells.push(RunCell {
-            offset: self.run.text.len() as u32,
-            x: pos[0],
-            color,
-        });
-        self.run.text.push_str(text);
+        self.vertices.extend_from_slice(&vertices[copied..]);
+        let first = self.indices.len() / 6 * 4;
+        push_quad_indices(&mut self.indices, first, self.vertices.len());
     }
 
-    /// Draws the cells queued since the last run ended.
-    pub fn end_line(&mut self, queue: &Queue, screen_size: [f32; 2]) {
-        let Some(variant) = self.run.variant.take() else {
-            return;
-        };
-        let y = self.run.y;
-        let mut text = mem::take(&mut self.run.text);
-        let mut cells = mem::take(&mut self.run.cells);
-        let glyphs = self.shaped_run(variant, &text);
+    /// Shapes a run, through the cache, and draws each glyph from the cell
+    /// its cluster starts in.
+    fn draw_run(
+        &mut self,
+        queue: &Queue,
+        variant: FontVariant,
+        y: f32,
+        text: &str,
+        cells: &[RunCell],
+        screen_size: [f32; 2],
+    ) {
+        let glyphs = self.shaped_run(variant, text);
         for glyph in glyphs.iter() {
-            let cell = cells.partition_point(|cell| cell.offset <= glyph.offset);
-            let cell = cells[cell.saturating_sub(1)];
+            let cell = cell_for(cells, glyph);
             self.add_glyph_id(
                 queue,
                 [cell.x + glyph.x, y + glyph.y],
@@ -964,17 +917,10 @@ impl TerminalRenderer {
                 cell.color,
             );
         }
-        // Hand the buffers back for the next run.
-        text.clear();
-        cells.clear();
-        self.run.text = text;
-        self.run.cells = cells;
     }
 
     fn shaped_run(&mut self, variant: FontVariant, text: &str) -> Arc<[ShapedGlyph]> {
-        let cache = &self.shaped_runs[variant as usize];
-        if let Some(glyphs) = cache.get(text) {
-            profile_count!("glyph.shape_cache_hit");
+        if let Some(glyphs) = self.shaped_runs[variant as usize].get(text) {
             return glyphs.clone();
         }
         let glyphs: Arc<[ShapedGlyph]> = self.shape_run(variant, text).into();
@@ -999,6 +945,291 @@ impl TerminalRenderer {
             FontVariant::Emoji => &self.emoji_font,
         };
         shape(&mut self.shape_context, font, font_size, text)
+    }
+}
+
+/// The cell of a run a shaped glyph is drawn from: the one its cluster
+/// starts in.
+fn cell_for(cells: &[RunCell], glyph: &ShapedGlyph) -> RunCell {
+    cells[cells
+        .partition_point(|cell| cell.offset <= glyph.offset)
+        .saturating_sub(1)]
+}
+
+/// A glyph's four vertices, `pos` being its pen position (a cell's bottom
+/// left plus its shaped offset). Indices are added when the vertices reach
+/// the renderer.
+fn push_glyph_quad(
+    vertices: &mut impl Extend<Vertex>,
+    glyph: &Glyph,
+    pos: [f32; 2],
+    screen_size: [f32; 2],
+    font_size: f32,
+    color: Color,
+) {
+    let color = color.inner();
+    let variant = match glyph.content {
+        Content::Color => GLYPH_VARIANT_IMAGE,
+        _ => GLYPH_VARIANT_GLYPH,
+    };
+    let ydt = font_size / 4.0;
+
+    let x0 = (pos[0] + glyph.placement.left as f32).round();
+    let y0 = ((pos[1] - ydt) - glyph.placement.top as f32).round();
+    let x1 = x0 + glyph.placement.width as f32;
+    let y1 = y0 + glyph.placement.height as f32;
+
+    let to_ndc = |x: f32, y: f32| -> [f32; 2] {
+        [
+            (x / screen_size[0]) * 2.0 - 1.0,
+            1.0 - (y / screen_size[1]) * 2.0,
+        ]
+    };
+    let [u0, v0] = glyph.uv_min;
+    let [u1, v1] = glyph.uv_max;
+    vertices.extend([
+        Vertex { pos: to_ndc(x0, y0), uv: [u0, v0], color, variant },
+        Vertex { pos: to_ndc(x1, y0), uv: [u1, v0], color, variant },
+        Vertex { pos: to_ndc(x0, y1), uv: [u0, v1], color, variant },
+        Vertex { pos: to_ndc(x1, y1), uv: [u1, v1], color, variant },
+    ]);
+}
+
+/// Something a [`RowBuilder`] couldn't draw from the caches, drawn by
+/// [`TerminalRenderer::append`] instead.
+#[derive(Clone, Copy)]
+enum Pending<'a> {
+    /// A single character, with ligatures off, not in the atlas yet.
+    Glyph {
+        /// How many of the chunk's vertices come before it.
+        at: usize,
+        pos: [f32; 2],
+        id: u16,
+        variant: FontVariant,
+        color: Color,
+    },
+    /// A run not shaped yet, or with a glyph not in the atlas yet.
+    Run {
+        at: usize,
+        variant: FontVariant,
+        y: f32,
+        text: &'a str,
+        cells: &'a [RunCell],
+    },
+}
+
+impl Pending<'_> {
+    fn at(&self) -> usize {
+        match self {
+            Self::Glyph { at, .. } | Self::Run { at, .. } => *at,
+        }
+    }
+}
+
+/// A [`RowBuilder`]'s output, for [`TerminalRenderer::append`]. It lives in
+/// the builder's arena, as plain slices, so it can leave the worker thread
+/// that built it.
+#[derive(Clone, Copy)]
+pub struct GlyphChunk<'a> {
+    vertices: &'a [Vertex],
+    pending: &'a [Pending<'a>],
+    screen_size: [f32; 2],
+    cache_hits: usize,
+}
+
+/// A read-only view of a [`TerminalRenderer`]'s faces and caches; see
+/// [`TerminalRenderer::caches`].
+#[derive(Clone, Copy)]
+pub struct GlyphCaches<'a> {
+    fonts: [&'a Font; FontVariant::COUNT],
+    glyph_maps: [&'a [CachedGlyph]; FontVariant::COUNT],
+    shaped_runs: &'a [AHashMap<Box<str>, Arc<[ShapedGlyph]>>; FontVariant::COUNT],
+    font_size: f32,
+    ligatures: bool,
+}
+
+impl<'a> GlyphCaches<'a> {
+    /// Starts collecting cells for [`TerminalRenderer::append`], building
+    /// everything in `arena`.
+    pub fn row_builder<'b>(self, screen_size: [f32; 2], arena: &'b Bump) -> RowBuilder<'a, 'b> {
+        RowBuilder {
+            caches: self,
+            screen_size,
+            arena,
+            run: LineRun {
+                variant: None,
+                y: 0.0,
+                text: BumpString::new_in(arena),
+                cells: BumpVec::new_in(arena),
+            },
+            vertices: BumpVec::new_in(arena),
+            pending: BumpVec::new_in(arena),
+            cache_hits: 0,
+        }
+    }
+
+    fn font(&self, variant: FontVariant) -> &'a Font {
+        self.fonts[variant as usize]
+    }
+
+    /// A glyph as the atlas has it, without rasterizing it: `Unknown` when
+    /// it hasn't been.
+    fn glyph(&self, variant: FontVariant, id: u16) -> CachedGlyph {
+        self.glyph_maps[variant as usize]
+            .get(usize::from(id))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn text_font_variant_for_cluster(&self, cluster: &str, bold: bool) -> FontVariant {
+        let text = if bold {
+            FontVariant::Bold
+        } else {
+            FontVariant::Normal
+        };
+        TerminalRenderer::font_variant_for_cluster(
+            cluster,
+            &[
+                (text, self.font(text)),
+                (FontVariant::Ime, self.font(FontVariant::Ime)),
+                (FontVariant::Icon, self.font(FontVariant::Icon)),
+                (FontVariant::Emoji, self.font(FontVariant::Emoji)),
+            ],
+        )
+    }
+}
+
+/// Collects rows' text into glyph quads, reading the caches without
+/// changing them; what they don't hold yet is left for
+/// [`TerminalRenderer::append`]. One per block of rows, so blocks can be
+/// built in parallel.
+pub struct RowBuilder<'a, 'b> {
+    caches: GlyphCaches<'a>,
+    screen_size: [f32; 2],
+    /// Where the builder's buffers and its output live, until the frame is
+    /// drawn and the arena reset.
+    arena: &'b Bump,
+    run: LineRun<'b>,
+    vertices: BumpVec<'b, Vertex>,
+    pending: BumpVec<'b, Pending<'b>>,
+    cache_hits: usize,
+}
+
+impl<'b> RowBuilder<'_, 'b> {
+    /// Queues one cell's text, drawn from `pos` (the cell's bottom left).
+    ///
+    /// Neighbouring cells in the same face are shaped together, so a font's
+    /// ligatures and contextual alternates join them. A run ends at a blank
+    /// cell, where the face changes, and at [`Self::end_line`], which must
+    /// follow the last cell of every line. Each glyph is drawn from the cell
+    /// its cluster starts in, keeping the grid even where the font's advance
+    /// is not a whole number of pixels.
+    pub fn push_cell(&mut self, pos: [f32; 2], text: &str, color: Color, bold: bool) {
+        // Ligatures don't span spaces, and splitting there makes runs words,
+        // which recur from frame to frame and line to line.
+        if text.is_empty() || text == " " {
+            self.end_line();
+            return;
+        }
+        let caches = self.caches;
+        let variant = caches.text_font_variant_for_cluster(text, bold);
+        if !caches.ligatures {
+            self.end_line();
+            let mut chars = text.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                let id = caches.font(variant).charmap().map(ch);
+                self.glyph(pos, id, variant, color);
+                return;
+            }
+        }
+        if self.run.variant != Some(variant) || self.run.y != pos[1] {
+            self.end_line();
+            self.run.variant = Some(variant);
+            self.run.y = pos[1];
+        }
+        self.run.cells.push(RunCell {
+            offset: self.run.text.len() as u32,
+            x: pos[0],
+            color,
+        });
+        self.run.text.push_str(text);
+    }
+
+    /// Draws the cells queued since the last run ended.
+    pub fn end_line(&mut self) {
+        let Some(variant) = self.run.variant.take() else {
+            return;
+        };
+        let caches = self.caches;
+        let shaped = caches.shaped_runs[variant as usize]
+            .get(self.run.text.as_str())
+            // The atlas can't grow here: every glyph must be in it already.
+            .filter(|glyphs| {
+                glyphs.iter().all(|glyph| {
+                    !matches!(caches.glyph(variant, glyph.id), CachedGlyph::Unknown)
+                })
+            });
+        let Some(glyphs) = shaped else {
+            self.pending.push(Pending::Run {
+                at: self.vertices.len(),
+                variant,
+                y: self.run.y,
+                text: self.arena.alloc_str(&self.run.text),
+                cells: self.arena.alloc_slice_copy(&self.run.cells),
+            });
+            self.run.text.clear();
+            self.run.cells.clear();
+            return;
+        };
+        self.cache_hits += 1;
+        for glyph in glyphs.iter() {
+            if let CachedGlyph::Ready(ready) = caches.glyph(variant, glyph.id) {
+                let cell = cell_for(&self.run.cells, glyph);
+                push_glyph_quad(
+                    &mut self.vertices,
+                    &ready,
+                    [cell.x + glyph.x, self.run.y + glyph.y],
+                    self.screen_size,
+                    caches.font_size,
+                    cell.color,
+                );
+            }
+        }
+        self.run.text.clear();
+        self.run.cells.clear();
+    }
+
+    fn glyph(&mut self, pos: [f32; 2], id: u16, variant: FontVariant, color: Color) {
+        let caches = self.caches;
+        match caches.glyph(variant, id) {
+            CachedGlyph::Ready(glyph) => push_glyph_quad(
+                &mut self.vertices,
+                &glyph,
+                pos,
+                self.screen_size,
+                caches.font_size,
+                color,
+            ),
+            CachedGlyph::Blank => {}
+            CachedGlyph::Unknown => self.pending.push(Pending::Glyph {
+                at: self.vertices.len(),
+                pos,
+                id,
+                variant,
+                color,
+            }),
+        }
+    }
+
+    /// Ends the last run and hands the result over.
+    pub fn finish(mut self) -> GlyphChunk<'b> {
+        self.end_line();
+        GlyphChunk {
+            vertices: self.vertices.into_bump_slice(),
+            pending: self.pending.into_bump_slice(),
+            screen_size: self.screen_size,
+            cache_hits: self.cache_hits,
+        }
     }
 }
 
