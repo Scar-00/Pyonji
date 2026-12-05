@@ -106,4 +106,4 @@ gpui_ce_wgpu = { git = "https://github.com/Scar-00/gpui-ce-fork", rev = "b7b61ab
 gpui_ce_windows = { git = "https://github.com/Scar-00/gpui-ce-fork", rev = "b7b61ab0a1b016218bb9d7d211bdc46b43b48c46" }
 
 [patch.crates-io]
-vt100 = { path = "../../oss/vt100-rust" }
+vt100 = { git = "https://github.com/Scar-00/vt100-rust", branch = "row-cells" }
