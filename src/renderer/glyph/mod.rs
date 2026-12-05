@@ -4,6 +4,8 @@ pub use system::{prewarm as prewarm_system_fonts, resolve_family, DEFAULT_FAMILI
 
 use std::{borrow::Cow, mem, sync::Arc};
 
+use ahash::AHashMap;
+
 use bytemuck::{Pod, Zeroable};
 use etagere::{AtlasAllocator, BucketedAtlasAllocator};
 use smallvec::SmallVec;
@@ -172,6 +174,25 @@ pub struct Glyph {
     content: Content,
 }
 
+/// What the glyph maps remember about a glyph id.
+#[derive(Debug, Clone, Copy, Default)]
+enum CachedGlyph {
+    /// Not rasterized yet.
+    #[default]
+    Unknown,
+    /// Rasterizes to nothing (a space, a zero-width mark): draw no quad.
+    Blank,
+    Ready(Glyph),
+}
+
+/// A grapheme cluster shaped once: the face it is drawn in and its glyphs
+/// with their offsets from the cell origin.
+#[derive(Debug, Clone)]
+struct ShapedCluster {
+    variant: FontVariant,
+    glyphs: SmallVec<[(u16, f32, f32); 4]>,
+}
+
 pub struct TerminalRenderer {
     font_size: f32,
     /// One column's width in pixels; see [`TerminalRenderer::measure_cell_width`].
@@ -199,11 +220,14 @@ pub struct TerminalRenderer {
     emoji_font: Font,
     scale_context: ScaleContext,
     shape_context: ShapeContext,
-    normal_glyph_map: Vec<Option<Glyph>>,
-    bold_glyph_map: Vec<Option<Glyph>>,
-    ime_glyph_map: Vec<Option<Glyph>>,
-    icon_glyph_map: Vec<Option<Glyph>>,
-    emoji_glyph_map: Vec<Option<Glyph>>,
+    normal_glyph_map: Vec<CachedGlyph>,
+    bold_glyph_map: Vec<CachedGlyph>,
+    ime_glyph_map: Vec<CachedGlyph>,
+    icon_glyph_map: Vec<CachedGlyph>,
+    emoji_glyph_map: Vec<CachedGlyph>,
+    /// Shaped clusters, indexed by `bold`. Offsets depend on the font size,
+    /// so this is cleared with the glyph maps and on size changes.
+    shaped_clusters: [AHashMap<Box<str>, ShapedCluster>; 2],
     glyph_atlas: BucketedAtlasAllocator,
     image_atlas: AtlasAllocator,
     atlas_size: [f32; 2],
@@ -217,6 +241,8 @@ impl TerminalRenderer {
     const EMOJI_FONT: &[u8] = include_bytes!("../../../resources/fonts/NotoEmoji.ttf");
     const DEFAULT_BUFFER_SIZE: u64 = (1024 * 16) * 32;
     const MAX_ATLAS_DIMENSION: u32 = 2048;
+    /// Distinct clusters kept shaped before the cache starts over.
+    const MAX_SHAPED_CLUSTERS: usize = 4096;
 
     fn load_glyph(&mut self, variant: FontVariant, id: u16) -> Option<Image> {
         let font = match variant {
@@ -262,13 +288,24 @@ impl TerminalRenderer {
         variant: FontVariant,
         glyph_id: u16,
     ) -> Option<Glyph> {
-        if let Some(Some(glyph)) = self.glyph_map(variant).get(glyph_id as usize) {
-            return Some(*glyph);
+        match self.glyph_map(variant).get(glyph_id as usize) {
+            Some(CachedGlyph::Ready(glyph)) => return Some(*glyph),
+            Some(CachedGlyph::Blank) => return None,
+            Some(CachedGlyph::Unknown) | None => {}
         }
         profile_scope!("glyph.rasterize_upload");
         profile_count!("glyph.cache_miss");
 
-        let image = self.load_glyph(variant, glyph_id)?;
+        // Remember glyphs with no pixels too: the atlas can't allocate an
+        // empty rectangle, so without this every space was rasterized again
+        // on every frame.
+        let image = self
+            .load_glyph(variant, glyph_id)
+            .filter(|image| image.placement.width > 0 && image.placement.height > 0);
+        let Some(image) = image else {
+            self.cache_glyph(variant, glyph_id, CachedGlyph::Blank);
+            return None;
+        };
         let size = etagere::size2(
             image.placement.width.cast_signed(),
             image.placement.height.cast_signed(),
@@ -341,12 +378,16 @@ impl TerminalRenderer {
             placement: image.placement,
             content: image.content,
         };
+        self.cache_glyph(variant, glyph_id, CachedGlyph::Ready(glyph));
+        Some(glyph)
+    }
+
+    fn cache_glyph(&mut self, variant: FontVariant, glyph_id: u16, entry: CachedGlyph) {
         let glyph_map = self.glyph_map_mut(variant);
         if glyph_id as usize >= glyph_map.len() {
-            glyph_map.resize(glyph_id as usize + 1, None);
+            glyph_map.resize(glyph_id as usize + 1, CachedGlyph::Unknown);
         }
-        glyph_map[glyph_id as usize] = Some(glyph);
-        Some(glyph)
+        glyph_map[glyph_id as usize] = entry;
     }
 
     fn font(&self, variant: FontVariant) -> &Font {
@@ -371,7 +412,7 @@ impl TerminalRenderer {
         }
     }
 
-    fn glyph_map(&self, variant: FontVariant) -> &Vec<Option<Glyph>> {
+    fn glyph_map(&self, variant: FontVariant) -> &Vec<CachedGlyph> {
         match variant {
             FontVariant::Normal => &self.normal_glyph_map,
             FontVariant::Bold => &self.bold_glyph_map,
@@ -381,7 +422,7 @@ impl TerminalRenderer {
         }
     }
 
-    fn glyph_map_mut(&mut self, variant: FontVariant) -> &mut Vec<Option<Glyph>> {
+    fn glyph_map_mut(&mut self, variant: FontVariant) -> &mut Vec<CachedGlyph> {
         match variant {
             FontVariant::Normal => &mut self.normal_glyph_map,
             FontVariant::Bold => &mut self.bold_glyph_map,
@@ -639,6 +680,7 @@ impl TerminalRenderer {
             ime_glyph_map: Vec::new(),
             icon_glyph_map: Vec::new(),
             emoji_glyph_map: Vec::new(),
+            shaped_clusters: Default::default(),
             scale_context: ScaleContext::new(),
             shape_context: ShapeContext::new(),
             normal_font,
@@ -661,10 +703,18 @@ impl TerminalRenderer {
         self.ime_glyph_map.clear();
         self.icon_glyph_map.clear();
         self.emoji_glyph_map.clear();
+        self.clear_shaped_clusters();
+    }
+
+    fn clear_shaped_clusters(&mut self) {
+        for map in &mut self.shaped_clusters {
+            map.clear();
+        }
     }
 
     pub fn set_font_size(&mut self, font_size: f32) {
         self.font_size = font_size;
+        self.clear_shaped_clusters();
         self.cell_width = Self::measure_cell_width(&self.normal_font, font_size);
     }
 
@@ -721,7 +771,7 @@ impl TerminalRenderer {
                 mapped_at_creation: false,
             });
         }
-        let index_size = self.indices.len() * mem::size_of::<u16>();
+        let index_size = self.indices.len() * mem::size_of::<u32>();
         if index_size >= self.index_buffer.size() as usize {
             self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("glyph indices"),
@@ -790,7 +840,7 @@ impl TerminalRenderer {
         let bl = to_ndc(x0, y1);
         let br = to_ndc(x1, y1);
 
-        let idx = self.vertices.len() as u16;
+        let idx = self.vertices.len() as u32;
         self.vertices.push(Vertex {
             pos: tl,
             uv: [glyph.uv_min[0], glyph.uv_min[1]],
@@ -858,7 +908,7 @@ impl TerminalRenderer {
         let bl = to_ndc(x0, y1);
         let br = to_ndc(x1, y1);
 
-        let idx = self.vertices.len() as u16;
+        let idx = self.vertices.len() as u32;
         self.vertices.push(Vertex {
             pos: tl,
             uv: [glyph.uv_min[0], glyph.uv_min[1]],
@@ -896,8 +946,36 @@ impl TerminalRenderer {
         color: Color,
         bold: bool,
     ) {
+        let shaped = match self.shaped_clusters[usize::from(bold)].get(cluster) {
+            Some(shaped) => shaped.clone(),
+            None => {
+                let shaped = self.shape_cluster(cluster, bold);
+                let cache = &mut self.shaped_clusters[usize::from(bold)];
+                if cache.len() >= Self::MAX_SHAPED_CLUSTERS {
+                    cache.clear();
+                }
+                cache.insert(cluster.into(), shaped.clone());
+                shaped
+            }
+        };
+        for (id, x, y) in shaped.glyphs {
+            self.add_glyph_id(
+                queue,
+                [pos[0] + x, pos[1] + y],
+                screen_size,
+                id,
+                shaped.variant,
+                color,
+            );
+        }
+    }
+
+    fn shape_cluster(&mut self, cluster: &str, bold: bool) -> ShapedCluster {
         profile_scope!("glyph.shape_cluster");
         let variant = self.text_font_variant_for_cluster(cluster, bold);
+        let font_size = self.font_size_for_variant(variant);
+        // Field by field rather than `self.font()`, so the shape context can
+        // be borrowed mutably alongside.
         let font = match variant {
             FontVariant::Normal => &self.normal_font,
             FontVariant::Bold => &self.bold_font,
@@ -905,7 +983,6 @@ impl TerminalRenderer {
             FontVariant::Icon => &self.icon_font,
             FontVariant::Emoji => &self.emoji_font,
         };
-        let font_size = self.font_size_for_variant(variant);
 
         let mut shaper = self
             .shape_context
@@ -916,22 +993,13 @@ impl TerminalRenderer {
 
         shaper.add_str(cluster);
 
-        let mut glyphs = SmallVec::<[_; 16]>::new_const();
+        let mut glyphs = SmallVec::new();
         shaper.shape_with(|cluster| {
             for glyph in cluster.glyphs {
                 glyphs.push((glyph.id, glyph.x, glyph.y));
             }
         });
-        for (id, x, y) in glyphs {
-            self.add_glyph_id(
-                queue,
-                [pos[0] + x, pos[1] + y],
-                screen_size,
-                id,
-                variant,
-                color,
-            );
-        }
+        ShapedCluster { variant, glyphs }
     }
 }
 

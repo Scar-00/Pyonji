@@ -6,8 +6,6 @@ rust-version = "1.95"
 
 [features]
 install = []
-# Built-in profiler (src/profiling.rs). Off by default; when off every probe
-# compiles to nothing. Enable with `cargo run --release --features profiling`.
 profiling = []
 
 [dependencies]
@@ -68,12 +66,6 @@ async-lsp = { version = "0.2.4", features = ["async-io"] }
 tower = "0.5.3"
 which = "8.0.6"
 
-[dev-dependencies]
-#gpui = { git = "https://github.com/gpui-ce/gpui-ce", features = ["test-support"], package = "gpui-ce" }
-
-# Without `static-dxc`, wgpu compiles shaders with FXC unless a dxcompiler.dll
-# happens to be on PATH. FXC takes 5+ seconds over GPUI's pipelines when the
-# window opens; DXC takes well under two.
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "29.0.3", features = ["static-dxc"] }
 windows-sys = { version = "0.61", features = [
@@ -90,8 +82,6 @@ winresource = "0.1.30"
 gpui-ce = { opt-level = 3 }
 gpui_ce_components = { opt-level = 3 }
 
-# Use the same GPUI fork for the component crates' upstream dependencies
-# too, so custom GPU handles and UI elements share the same GPUI types.
 [patch."https://github.com/gpui-ce/gpui-ce"]
 gpui-ce = { git = "https://github.com/Scar-00/gpui-ce-fork", rev = "b7b61ab0a1b016218bb9d7d211bdc46b43b48c46" }
 gpui_ce_apple = { git = "https://github.com/Scar-00/gpui-ce-fork", rev = "b7b61ab0a1b016218bb9d7d211bdc46b43b48c46" }
@@ -113,6 +103,5 @@ gpui_ce_web = { git = "https://github.com/Scar-00/gpui-ce-fork", rev = "b7b61ab0
 gpui_ce_wgpu = { git = "https://github.com/Scar-00/gpui-ce-fork", rev = "b7b61ab0a1b016218bb9d7d211bdc46b43b48c46" }
 gpui_ce_windows = { git = "https://github.com/Scar-00/gpui-ce-fork", rev = "b7b61ab0a1b016218bb9d7d211bdc46b43b48c46" }
 
-# vt100 with line reflow on resize (see Grid::reflow on the reflow branch).
 [patch.crates-io]
-vt100 = { git = "https://github.com/Scar-00/vt100-rust", branch = "reflow" }
+vt100 = { git = "https://github.com/Scar-00/vt100-rust", branch = "perf-2" }

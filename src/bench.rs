@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use block_on;
+use futures::executor::block_on;
 use wgpu::{
     Device, DeviceDescriptor, Extent3d, Instance, InstanceDescriptor, PollType, PowerPreference,
     Queue, RequestAdapterOptions, TextureDescriptor, TextureDimension, TextureFormat,
@@ -526,7 +526,7 @@ fn bench_render() {
             .map(|g| usize::from(g.rows) * usize::from(g.cols))
             .sum();
         println!(
-            "{:<22} {:>9} {:>7} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?}{}",
+            "{:<22} {:>9} {:>7} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?}",
             scenario.name,
             format!("{total_cols}x{total_rows}"),
             cells,
@@ -536,13 +536,6 @@ fn bench_render() {
             cpu.p99,
             gpu.mean,
             gpu.p99,
-            // Each cell is one background quad and up to one glyph quad, 4
-            // vertices each, indexed with u16.
-            if cells * 4 > usize::from(u16::MAX) {
-                "  !! >65535 vertices: u16 indices wrap"
-            } else {
-                ""
-            }
         );
         let _ = cpu.max;
         dump_profile(scenario.name);
