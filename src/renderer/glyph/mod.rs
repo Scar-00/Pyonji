@@ -838,7 +838,14 @@ impl TerminalRenderer {
         let Some(glyph) = self.get_or_create_glyph_id(queue, variant, id) else {
             return;
         };
-        push_glyph_quad(&mut self.vertices, &glyph, pos, screen_size, self.font_size, color);
+        push_glyph_quad(
+            &mut self.vertices,
+            &glyph,
+            pos,
+            screen_size,
+            self.font_size,
+            color,
+        );
     }
 
     /// What [`RowBuilder`]s read: the faces and caches, without the GPU
@@ -988,10 +995,30 @@ fn push_glyph_quad(
     let [u0, v0] = glyph.uv_min;
     let [u1, v1] = glyph.uv_max;
     vertices.extend([
-        Vertex { pos: to_ndc(x0, y0), uv: [u0, v0], color, variant },
-        Vertex { pos: to_ndc(x1, y0), uv: [u1, v0], color, variant },
-        Vertex { pos: to_ndc(x0, y1), uv: [u0, v1], color, variant },
-        Vertex { pos: to_ndc(x1, y1), uv: [u1, v1], color, variant },
+        Vertex {
+            pos: to_ndc(x0, y0),
+            uv: [u0, v0],
+            color,
+            variant,
+        },
+        Vertex {
+            pos: to_ndc(x1, y0),
+            uv: [u1, v0],
+            color,
+            variant,
+        },
+        Vertex {
+            pos: to_ndc(x0, y1),
+            uv: [u0, v1],
+            color,
+            variant,
+        },
+        Vertex {
+            pos: to_ndc(x1, y1),
+            uv: [u1, v1],
+            color,
+            variant,
+        },
     ]);
 }
 
@@ -1034,7 +1061,6 @@ pub struct GlyphChunk<'a> {
     vertices: &'a [Vertex],
     pending: &'a [Pending<'a>],
     screen_size: [f32; 2],
-    cache_hits: usize,
 }
 
 /// A read-only view of a [`TerminalRenderer`]'s faces and caches; see
@@ -1165,9 +1191,9 @@ impl<'b> RowBuilder<'_, 'b> {
             .get(self.run.text.as_str())
             // The atlas can't grow here: every glyph must be in it already.
             .filter(|glyphs| {
-                glyphs.iter().all(|glyph| {
-                    !matches!(caches.glyph(variant, glyph.id), CachedGlyph::Unknown)
-                })
+                glyphs
+                    .iter()
+                    .all(|glyph| !matches!(caches.glyph(variant, glyph.id), CachedGlyph::Unknown))
             });
         let Some(glyphs) = shaped else {
             self.pending.push(Pending::Run {
@@ -1228,7 +1254,6 @@ impl<'b> RowBuilder<'_, 'b> {
             vertices: self.vertices.into_bump_slice(),
             pending: self.pending.into_bump_slice(),
             screen_size: self.screen_size,
-            cache_hits: self.cache_hits,
         }
     }
 }
@@ -1323,7 +1348,10 @@ mod tests {
             );
         }
         // A cluster of several characters starts where its first one does.
-        let offsets: Vec<u32> = shape("ae\u{301}x").iter().map(|glyph| glyph.offset).collect();
+        let offsets: Vec<u32> = shape("ae\u{301}x")
+            .iter()
+            .map(|glyph| glyph.offset)
+            .collect();
         assert_eq!(offsets.first(), Some(&0));
         assert_eq!(offsets.last(), Some(&4));
         assert!(!offsets.contains(&2), "{offsets:?}");

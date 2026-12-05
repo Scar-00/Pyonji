@@ -54,7 +54,7 @@ impl Pty {
                 pixel_height: 0,
             })
             .context("failed to open pty pair")?;
-        let shell = shell.map(|shell| which::which(shell).ok()).flatten();
+        let shell = shell.and_then(|shell| which::which(shell).ok());
         let shell = shell.map(|shell| shell.display().to_string());
         let program_name = shell.unwrap_or(Self::get_shell());
         let mut cmd = CommandBuilder::new(program_name);
@@ -185,75 +185,6 @@ impl Pty {
             killer,
             input_stamp: None,
         })
-
-        /*const SSH_SOCKET: Token = Token(0);
-        const COMMAND_WAKER: Token = Token(1);
-
-        let stream = TcpStream::connect(("192.168.178.20", 22))?;
-        let readiness = stream.try_clone()?;
-        readiness.set_nonblocking(true);
-        let mut session = Session::new()?;
-        session.set_tcp_stream(stream);
-        session.handshake()?;
-
-        if !session.authenticated() {
-            anyhow::bail!("failed to auth session");
-        }
-        session.set_blocking(false);
-
-        let mut channel = session.channel_session()?;
-
-        channel.request_pty(
-            "xterm-256color",
-            None,
-            Some((u32::from(cols), u32::from(rows), 0, 0)),
-        )?;
-
-        channel.handle_extended_data(ExtendedData::Merge)?;
-        channel.shell()?;
-
-        let mut mio_socket = MioTcpStream::from_std(readiness);
-        let mut poll = Poll::new()?;
-
-        poll.registry().register(
-            &mut mio_socket,
-            SSH_SOCKET,
-            Interest::READABLE,
-        )?;
-
-        let waker = Arc::new(Waker::new(
-            poll.registry(),
-            COMMAND_WAKER,
-        )?);
-
-
-        let mut waiter = channel.clone();
-        let mut reader = channel.clone();
-
-        std::thread::spawn({
-            let tx = tx.clone();
-            move || {
-                _ = dbg!(waiter.wait_eof());
-                _ = dbg!(waiter.wait_close());
-                println!("closed");
-                _ = tx.send_event(Event::Closed(id));
-            }
-        });
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => {
-                        _ = tx.send_event(Event::Closed(id));
-                        break;
-                    }
-                    Ok(n) => {
-                        println!("data = {:?}", str::from_utf8(&buf[..n]));
-                        _ = tx.send_event(Event::Data(id, buf[..n].to_vec()));
-                    }
-                }
-            }
-        });*/
     }
 
     fn spawn_writer(mut writer: Box<dyn Write + Send>) -> Sender<Vec<u8>> {

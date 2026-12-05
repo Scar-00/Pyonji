@@ -1,13 +1,13 @@
 use anyhow::Result;
-use std::cell::Cell;
 use async_channel::Sender;
 use mlua::prelude::*;
+use std::cell::Cell;
 use std::{collections::HashMap, num::NonZero, path::Path};
 
 use crate::{
     pty::{Event, Pty, SshConnection},
     renderer::{Color, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND},
-    terminal::{CursorState, TerminalSession},
+    terminal::TerminalSession,
 };
 use vt100::Callbacks;
 
@@ -69,19 +69,12 @@ impl CB {
         }
     }
 
-    /// Answer OSC color queries with the colors the renderer draws, so
-    /// programs like Neovim can pick a light or dark theme. Colors can't be
-    /// changed, so set requests are ignored.
     fn osc_reply(params: &[&[u8]]) -> Option<String> {
         let reply = |code: &str, color: Color| {
             let [r, g, b, _] = color.inner();
-            // xterm's 16-bit form: each byte repeated, e.g. 0xc6 -> c6c6.
-            // Always ST-terminated: vt100 doesn't tell callbacks whether the
-            // query ended with BEL or ST.
             format!("\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\")
         };
         let replies: String = match params {
-            // OSC 4: `index;?` pairs, any number of them.
             [b"4", pairs @ ..] => pairs
                 .as_chunks::<2>()
                 .0
@@ -90,10 +83,6 @@ impl CB {
                 .filter_map(|[index, _]| std::str::from_utf8(index).ok()?.parse::<u8>().ok())
                 .map(|idx| reply(&format!("4;{idx}"), vt100::Color::Idx(idx).into()))
                 .collect(),
-            // OSC 10/11: each further argument applies to the next code, so
-            // `10;?;?` asks for foreground and background, and
-            // `10;#fff;?` sets the foreground (ignored) and asks for the
-            // background.
             [code @ (b"10" | b"11"), specs @ ..] => {
                 let first = if *code == b"10" { 10 } else { 11 };
                 specs
@@ -112,9 +101,6 @@ impl CB {
         (!replies.is_empty()).then_some(replies)
     }
 
-    /// Answer CSI queries. Programs block until these replies arrive: ConPTY
-    /// waits on the cursor position at startup, and Neovim waits on DA1 as the
-    /// sentinel for its other probes.
     fn csi_reply(
         screen: &vt100::Screen,
         i1: Option<u8>,
@@ -299,7 +285,6 @@ impl SessionManager {
                         pty: writer,
                     },
                 ),
-                cursor_style: CursorState::Bar,
                 title: "cmd".into(),
                 custom_title: None,
                 mouse_pressed_button: None,
@@ -337,7 +322,6 @@ impl SessionManager {
                         pty: writer,
                     },
                 ),
-                cursor_style: CursorState::Bar,
                 title: "ssh".into(),
                 custom_title: None,
                 mouse_pressed_button: None,
@@ -364,10 +348,6 @@ impl SessionManager {
             // First output after the user typed: the shell's echo.
             stamp.record_since("input.key_to_pty_output");
             session.input_stamp.set(Some(stamp));
-        }
-        {
-            profile_scope!("session.cursor_style_scan");
-            session.interrupt_pty_data(data);
         }
         profile_scope!("vt.process");
         profile_count!("vt.process.bytes", data.len());

@@ -12,7 +12,6 @@ profiling = []
 anyhow = "1.0"
 async-channel = "2.5.0"
 bytemuck = { version = "1.25.2", features = ["derive"] }
-cansi = "2.2.1"
 etagere = "0.3.0"
 swash = "0.2.10"
 portable-pty = "0.9.0"
@@ -41,7 +40,6 @@ reqwest = { version = "0.13.4", features = ["json"] }
 smol = "2.0.2"
 futures = "0.3.32"
 futures-util = "0.3.32"
-crossbeam = "0.8.4"
 crossbeam-channel = "0.5.16"
 async-compat = "0.2.5"
 serde_json = "1.0.150"
@@ -59,7 +57,6 @@ gpui_ce_components = { git = "https://github.com/Scar-00/gpui-component-fork", f
 gpui_ce_components_base = { git = "https://github.com/Scar-00/gpui-component-fork", features = ["inspector"] }
 gpui_ce_components_assets = { git = "https://github.com/Scar-00/gpui-component-fork" }
 gpui_ce_components_macros = { git = "https://github.com/Scar-00/gpui-component-fork" }
-gpui_ce_components_shell = { git = "https://github.com/Scar-00/gpui-component-fork" }
 rust-embed = "8.11.0"
 chrono = "0.4.45"
 async-lsp = { version = "0.2.4", features = ["async-io"] }

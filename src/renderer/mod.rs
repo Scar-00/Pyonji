@@ -14,21 +14,19 @@ use rayon::prelude::*;
 use anyhow::Result;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-use vt100::Screen;
+use vt100::{CursorStyle, Screen};
 use wgpu::{
     CommandEncoderDescriptor, Device, LoadOp, Operations, Queue, RenderPassColorAttachment,
     RenderPassDescriptor, StoreOp, TextureFormat, TextureView,
 };
 
-use crate::terminal::{CursorState, Divider, PaneGeometry, SplitDirection};
 use crate::profiling::Stamp;
+use crate::terminal::{Divider, PaneGeometry, SplitDirection};
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Color([u8; 4]);
 
-/// Text in the default color.
 pub const DEFAULT_FOREGROUND: Color = Color([0xc6, 0xd0, 0xf5, 0xFF]);
-/// Cells in the default color, and the window behind them.
 pub const DEFAULT_BACKGROUND: Color = Color([0x18, 0x18, 0x18, 0xFF]);
 
 #[allow(unused)]
@@ -54,10 +52,6 @@ impl Color {
         ])
     }
 
-    /// Convert to the float color used for clear values. Like the shaders,
-    /// this passes sRGB-encoded bytes through unchanged (see background.rs):
-    /// GPUI composites in pass-through sRGB, so converting to linear here
-    /// would darken the output.
     pub fn to_wgpu(self) -> wgpu::Color {
         let [r, g, b, a] = self.0;
         wgpu::Color {
@@ -69,7 +63,6 @@ impl Color {
     }
 }
 
-/// Mix `color` toward `toward` by `amount` (0 keeps `color`).
 fn fade(color: Color, toward: Color, amount: f32) -> Color {
     let [r, g, b, a] = color.0;
     let [tr, tg, tb, _] = toward.0;
@@ -95,34 +88,24 @@ pub struct Renderer {
     divider_renderer: BackgroundRenderer,
     font_size: f32,
     line_height: f32,
-    /// Scratch for one frame, reset once it is submitted: the row blocks,
-    /// their results and the IME preedit's text.
     frame_arena: Bump,
-    /// One arena per row block, so blocks build on separate threads without
-    /// sharing an allocator. Reset with `frame_arena`; after a few frames
-    /// each keeps a chunk large enough that frames stop allocating.
     block_arenas: Vec<Bump>,
 }
 
 #[derive(Debug)]
 pub struct Pane<'a> {
     pub screen: &'a Screen,
-    pub cursor_style: &'a CursorState,
     pub geometry: PaneGeometry,
     pub is_active: bool,
     pub selection: Option<&'a crate::terminal::Selection>,
 }
 
-/// Colours for what the renderer draws around the cells, taken from the theme.
 #[derive(Debug, Clone, Copy)]
 pub struct Chrome<'a> {
     pub divider: [u8; 4],
     pub divider_active: [u8; 4],
     pub cursor: [u8; 4],
-    /// Divider segments bordering the focused pane.
     pub active_dividers: &'a [Divider],
-    /// How far to darken the whole grid (0 leaves it alone), for when a
-    /// dialog sits on top of it.
     pub dim: f32,
 }
 
@@ -180,12 +163,10 @@ impl Renderer {
         self.terminal_renderer.set_font_family(font_family);
     }
 
-    /// Whether the font's ligatures join neighbouring cells.
     pub fn set_ligatures(&mut self, ligatures: bool) {
         self.terminal_renderer.set_ligatures(ligatures);
     }
 
-    /// One column's width in pixels, measured from the grid's font.
     pub fn cell_width(&self) -> f32 {
         self.terminal_renderer.cell_width()
     }
@@ -251,7 +232,9 @@ impl Renderer {
                     .par_iter_mut()
                     .zip(blocks.par_iter())
                     .zip(arenas.par_iter_mut())
-                    .for_each(|((slot, block), arena)| build_into(slot, block, &ctx, caches, arena));
+                    .for_each(|((slot, block), arena)| {
+                        build_into(slot, block, &ctx, caches, arena)
+                    });
             }
             // In row order, so overlapping glyphs blend as they did on one thread.
             for chunk in chunks.iter().flatten() {
@@ -293,16 +276,16 @@ impl Renderer {
                 let x = cell_width * (f32::from(pane.geometry.x) + f32::from(col));
                 let y = self.line_height * (f32::from(pane.geometry.y) + f32::from(row) + 1.0);
                 let [x, y] = self.ndc([x, y], size);
-                let [w, h] = match pane.cursor_style {
-                    CursorState::Bar => [
+                let [w, h] = match pane.screen.cursor_style() {
+                    CursorStyle::BlinkVerticalBar | CursorStyle::SteadyVerticalBar => [
                         (self.font_size * 0.18) / size[0] as f32,
                         (self.line_height * 2.0) / size[1] as f32,
                     ],
-                    CursorState::Block => [
+                    CursorStyle::Default | CursorStyle::BlinkBlock | CursorStyle::SteadyBlock => [
                         (cell_width * 2.0) / size[0] as f32,
                         (self.line_height * 2.0) / size[1] as f32,
                     ],
-                    CursorState::Underline => [
+                    CursorStyle::BlinkUnderline | CursorStyle::SteadyUnderline => [
                         (cell_width * 2.0) / size[0] as f32,
                         (self.line_height * 0.1) / size[1] as f32,
                     ],
@@ -401,7 +384,10 @@ impl Renderer {
             }
         }
         build_chrome.record_since("render.build_chrome");
-        profile_value!("render.background_quads", self.background_renderer.quad_count());
+        profile_value!(
+            "render.background_quads",
+            self.background_renderer.quad_count()
+        );
         profile_value!("render.glyph_quads", self.terminal_renderer.quad_count());
 
         profile_scope!("render.encode_submit");
@@ -482,38 +468,29 @@ impl Renderer {
     }
 }
 
-/// What building any block of rows reads from the frame.
 struct FrameCtx<'a> {
     cell_width: f32,
     line_height: f32,
     size: [u32; 2],
     screen_size: [f32; 2],
-    /// One cell's width and height in NDC.
     cell_ndc: [f32; 2],
     chrome: Chrome<'a>,
     dim_inactive: bool,
 }
 
-/// Rows of one pane, built together on one thread.
 struct RowBlock<'a, 'p> {
     pane: &'a Pane<'p>,
     rows: Range<u16>,
 }
 
-/// A [`RowBlock`]'s backgrounds and text, ready to queue.
 struct Chunk<'a> {
     backgrounds: &'a [BgVertex],
     text: GlyphChunk<'a>,
 }
 
-/// Grids smaller than this are built on the calling thread: handing out
-/// work costs more than it saves.
 const PARALLEL_MIN_CELLS: usize = 4096;
-/// Rows below which a block isn't worth a thread of its own.
 const MIN_BLOCK_ROWS: usize = 8;
 
-/// The panes' rows in blocks, about one per thread across all panes, so one
-/// large pane is shared out as well as several small ones.
 fn row_blocks<'a, 'p, 'b>(
     panes: &'a [Pane<'p>],
     threads: usize,
@@ -522,19 +499,23 @@ fn row_blocks<'a, 'p, 'b>(
     let panes = panes
         .iter()
         .filter(|pane| pane.geometry.cols > 0 && pane.geometry.rows > 0);
-    let total_rows: usize = panes.clone().map(|pane| usize::from(pane.screen.size().0.get())).sum();
+    let total_rows: usize = panes
+        .clone()
+        .map(|pane| usize::from(pane.screen.size().0.get()))
+        .sum();
     let block_rows = total_rows.div_ceil(threads.max(1)).max(MIN_BLOCK_ROWS) as u16;
     let blocks = panes.flat_map(|pane| {
         let rows = pane.screen.size().0.get();
-        (0..rows).step_by(usize::from(block_rows)).map(move |start| RowBlock {
-            pane,
-            rows: start..rows.min(start.saturating_add(block_rows)),
-        })
+        (0..rows)
+            .step_by(usize::from(block_rows))
+            .map(move |start| RowBlock {
+                pane,
+                rows: start..rows.min(start.saturating_add(block_rows)),
+            })
     });
     BumpVec::from_iter_in(blocks, arena)
 }
 
-/// Builds `block` into its own `arena`, leaving the result in `slot`.
 fn build_into<'b>(
     slot: &mut Option<Chunk<'b>>,
     block: &RowBlock<'_, '_>,
@@ -545,9 +526,6 @@ fn build_into<'b>(
     *slot = Some(build_block(block, ctx, glyphs, arena));
 }
 
-/// Backgrounds and text for a block of rows. Only reads `glyphs`, so blocks
-/// build in parallel; what the caches lack is drawn when the chunk is
-/// appended.
 fn build_block<'b>(
     block: &RowBlock<'_, '_>,
     ctx: &FrameCtx<'_>,
@@ -633,12 +611,7 @@ fn build_block<'b>(
                 fg_color
             };
             let fg_color = fade(fg_color, Color::rgb(0, 0, 0), ctx.chrome.dim);
-            text.push_cell(
-                [x, y],
-                contents,
-                fg_color,
-                cell.bold(),
-            );
+            text.push_cell([x, y], contents, fg_color, cell.bold());
         }
         text.end_line();
     }

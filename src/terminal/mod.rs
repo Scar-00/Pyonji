@@ -2,17 +2,10 @@ pub mod manager;
 mod selection;
 use crate::profiling::Stamp;
 use crate::pty::Pty;
-use std::cell::Cell;
 use gpui::{KeyDownEvent, Modifiers, MouseButton};
 pub use manager::*;
 pub use selection::Selection;
-
-#[derive(Debug)]
-pub enum CursorState {
-    Bar,
-    Block,
-    Underline,
-}
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitDirection {
@@ -589,14 +582,11 @@ pub struct TerminalSession {
     pub _id: SessionId,
     pub pty: Pty,
     pub vt: vt100::Parser<CB>,
-    pub cursor_style: CursorState,
     title: String,
     custom_title: Option<String>,
     pub mouse_pressed_button: Option<MouseButton>,
     pub last_mouse_cell: Option<(u16, u16)>,
     pub selection: Option<Selection>,
-    /// Set when output answers input, taken by the next frame that draws it,
-    /// for the profiler's key-to-frame latency. Zero-sized without `profiling`.
     pub input_stamp: Cell<Option<Stamp>>,
 }
 
@@ -655,12 +645,6 @@ impl TerminalSession {
         };
         self.vt.screen_mut().set_scrollback(next);
         self.vt.screen().scrollback() != current
-    }
-
-    fn interrupt_pty_data(&mut self, data: &[u8]) {
-        if let Some(style) = cursor_style_in(data) {
-            self.cursor_style = style;
-        }
     }
 
     /// Translate a GPUI key-down into pty bytes for the active session.
@@ -1028,23 +1012,6 @@ fn uses_text_input(event: &KeyDownEvent) -> bool {
                 || event.keystroke.key == "space"))
 }
 
-/// The last DECSCUSR cursor shape `data` sets, if any.
-pub(crate) fn cursor_style_in(data: &[u8]) -> Option<CursorState> {
-    let Ok(str) = str::from_utf8(data) else {
-        return None;
-    };
-    let mut style = None;
-    for m in cansi::parse(str) {
-        match m.text {
-            "\x1b[1 q" | "\x1b[2 q" => style = Some(CursorState::Block),
-            "\x1b[3 q" | "\x1b[4 q" => style = Some(CursorState::Underline),
-            "\x1b[0 q" | "\x1b[5 q" | "\x1b[6 q" => style = Some(CursorState::Bar),
-            _ => {}
-        }
-    }
-    style
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1207,4 +1174,3 @@ mod tests {
         );
     }
 }
-

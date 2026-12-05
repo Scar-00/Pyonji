@@ -314,7 +314,6 @@ impl Terminal {
             }
             pane_data.push(RendererPane {
                 screen: session.vt.screen(),
-                cursor_style: &session.cursor_style,
                 geometry,
                 is_active: Some(session_id) == active,
                 selection: session.selection.as_ref(),
