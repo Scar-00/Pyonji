@@ -8686,7 +8686,6 @@ dependencies = [
 [[package]]
 name = "vt100"
 version = "0.18.1"
-source = "git+https://github.com/Scar-00/vt100-rust?branch=perf-2#02cb12bdd9720b7ab8d0e979ba0d174f474946a7"
 dependencies = [
  "itoa",
  "unicode-width 0.2.3",

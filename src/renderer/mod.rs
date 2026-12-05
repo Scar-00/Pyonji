@@ -202,45 +202,71 @@ impl Renderer {
             }
             let (rows, cols) = pane.screen.size();
             for row in 0..rows.get() {
-                for col in 0..cols.get() {
-                    let Some(cell) = pane.screen.cell(row, col) else {
+                let Some(cells) = pane.screen.row_cells(row) else {
+                    continue;
+                };
+                let selected_cols = pane
+                    .selection
+                    .and_then(|selection| selection.columns(pane.screen, row));
+                let y = self.line_height * (f32::from(pane.geometry.y) + f32::from(row) + 1.0);
+                // A row scrolled back into view keeps the width it was
+                // written at.
+                for (col, cell) in (0..cols.get()).zip(cells) {
+                    let contents = cell.contents();
+                    // The second half of a wide character has no text of its
+                    // own, but isn't a gap: emoji sequences continue past it.
+                    let continuation = cell.is_wide_continuation();
+                    let blank = !continuation && (contents.is_empty() || contents == " ");
+                    let selected = selected_cols.as_ref().is_some_and(|cols| {
+                        // A wide character's second half goes with its first.
+                        let col = if cell.is_wide_continuation() {
+                            col.saturating_sub(1)
+                        } else {
+                            col
+                        };
+                        cols.contains(&col)
+                    });
+                    // Most of a screen is empty cells in the default colours,
+                    // which the clear behind the grid already draws.
+                    let default_colors =
+                        !selected && !cell.inverse() && cell.bgcolor() == vt100::Color::Default;
+                    if blank && default_colors {
+                        self.terminal_renderer.end_line(&self.queue, screen_size);
                         continue;
-                    };
-                    let fg_color = match cell.fgcolor() {
-                        vt100::Color::Default => DEFAULT_FOREGROUND,
-                        x => Color::from(x),
-                    };
-                    let selected = pane
-                        .selection
-                        .is_some_and(|selection| selection.contains(pane.screen, row, col));
-                    let fg_color = if selected {
-                        Color::rgb(24, 24, 24)
+                    }
+                    if continuation && default_colors {
+                        continue;
+                    }
+
+                    let (fg_color, bg_color) = if selected {
+                        (Color::rgb(24, 24, 24), Color::rgb(201, 167, 232))
                     } else {
-                        fg_color
-                    };
-                    let bg_color = if selected {
-                        Color::rgb(201, 167, 232)
-                    } else {
-                        Color::from(cell.bgcolor())
+                        let fg_color = match cell.fgcolor() {
+                            vt100::Color::Default => DEFAULT_FOREGROUND,
+                            x => Color::from(x),
+                        };
+                        let bg_color = Color::from(cell.bgcolor());
+                        if cell.inverse() {
+                            (bg_color, fg_color)
+                        } else {
+                            (fg_color, bg_color)
+                        }
                     };
                     let x = cell_width * (f32::from(pane.geometry.x) + f32::from(col));
-                    let y = self.line_height * (f32::from(pane.geometry.y) + f32::from(row) + 1.0);
-                    {
+                    // The clear is the default background, faded the same way.
+                    if bg_color != DEFAULT_BACKGROUND {
                         let [x, y] = self.ndc([x, y], size);
-                        let bg_color = if cell.inverse() && !selected {
-                            fg_color
-                        } else {
-                            bg_color
-                        };
                         let bg_color = fade(bg_color, Color::rgb(0, 0, 0), chrome.dim);
                         self.background_renderer
                             .add_rect(x, y, w, h, bg_color.inner());
                     }
-                    let fg_color = if cell.inverse() && !selected {
-                        bg_color
-                    } else {
-                        fg_color
-                    };
+                    if blank {
+                        self.terminal_renderer.end_line(&self.queue, screen_size);
+                        continue;
+                    }
+                    if continuation {
+                        continue;
+                    }
                     let fg_color = if dim_inactive && !pane.is_active {
                         // Toward the background, not the default foreground:
                         // most text already is the default foreground, so
@@ -250,18 +276,14 @@ impl Renderer {
                         fg_color
                     };
                     let fg_color = fade(fg_color, Color::rgb(0, 0, 0), chrome.dim);
-                    // The second half of a wide character has no text of its
-                    // own; skipping it keeps the run going past it.
-                    if !cell.is_wide_continuation() {
-                        self.terminal_renderer.push_cell(
-                            &self.queue,
-                            [x, y],
-                            screen_size,
-                            cell.contents(),
-                            fg_color,
-                            cell.bold(),
-                        );
-                    }
+                    self.terminal_renderer.push_cell(
+                        &self.queue,
+                        [x, y],
+                        screen_size,
+                        contents,
+                        fg_color,
+                        cell.bold(),
+                    );
                 }
                 self.terminal_renderer.end_line(&self.queue, screen_size);
             }

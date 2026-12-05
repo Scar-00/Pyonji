@@ -1,5 +1,7 @@
 //! Pane-local text ranges, anchored to scrollback rather than viewport rows.
 
+use std::ops::RangeInclusive;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Cell {
     row: i64,
@@ -44,10 +46,18 @@ impl Selection {
         (self.anchor.min(self.end), self.anchor.max(self.end))
     }
 
-    pub fn contains(&self, screen: &vt100::Screen, row: u16, col: u16) -> bool {
-        let cell = Self::cell(screen, row, col);
+    /// The columns selected in visible row `row`, if any. The second half of
+    /// a wide character is selected with its first: test it as `col - 1`.
+    /// Worked out once per row, so drawing needn't test every cell.
+    pub fn columns(&self, screen: &vt100::Screen, row: u16) -> Option<RangeInclusive<u16>> {
+        let row = i64::from(row) - screen.scrollback() as i64;
         let (start, end) = self.range();
-        start <= cell && cell <= end
+        if row < start.row || row > end.row {
+            return None;
+        }
+        let first = if row == start.row { start.col } else { 0 };
+        let last = if row == end.row { end.col } else { u16::MAX };
+        Some(first..=last)
     }
 
     pub fn text(&self, screen: &vt100::Screen) -> String {
@@ -110,7 +120,9 @@ mod tests {
         let mut wide = Selection::new(screen, 0, 7);
         wide.extend(screen, 0, 9);
         assert_eq!(wide.text(screen), "世界");
-        assert!(wide.contains(screen, 0, 7));
+        // 世 starts at column 6; selecting from its second half takes it all.
+        assert_eq!(wide.columns(screen, 0), Some(6..=8));
+        assert_eq!(wide.columns(screen, 1), None);
     }
 
     #[test]
@@ -122,7 +134,13 @@ mod tests {
         parser.screen_mut().set_scrollback(0);
         selection.extend(parser.screen(), 0, 4);
         assert_eq!(selection.text(parser.screen()), "abcdefghij\nklmno");
-        assert!(selection.contains(parser.screen(), 0, 2));
-        assert!(!selection.contains(parser.screen(), 1, 0));
+        // Scrolled back a row, the soft-wrapped middle row is selected
+        // whole and the row the selection ends in up to its end.
+        parser.screen_mut().set_scrollback(1);
+        assert_eq!(selection.columns(parser.screen(), 0), Some(0..=u16::MAX));
+        assert_eq!(selection.columns(parser.screen(), 1), Some(0..=4));
+        parser.screen_mut().set_scrollback(0);
+        assert_eq!(selection.columns(parser.screen(), 0), Some(0..=4));
+        assert_eq!(selection.columns(parser.screen(), 1), None);
     }
 }
