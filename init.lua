@@ -174,3 +174,18 @@ function CleanUpWorkspace()
 end
 
 py:register('clean', CleanUpWorkspace);
+
+local themes = require("lua.themes");
+
+py:register('theme', function(name)
+    if themes[name] == nil then
+        local names = {};
+        for theme in pairs(themes) do
+            table.insert(names, theme);
+        end
+        table.sort(names);
+        print("themes: " .. table.concat(names, ", "));
+        return;
+    end
+    py:config({ colors = themes[name] });
+end);

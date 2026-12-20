@@ -312,6 +312,9 @@ impl Pane {
 pub struct Tab {
     root: Option<Pane>,
     active_session: Option<SessionId>,
+    /// Focus mode: the active pane fills the tab and the others wait behind
+    /// it, keeping their place in the split tree for when it ends.
+    focused: bool,
 }
 
 /// Transfer a session only after the destination has accepted it.
@@ -354,6 +357,7 @@ impl Tab {
         Self {
             root: Some(Pane::new(session)),
             active_session: Some(session),
+            focused: false,
         }
     }
 
@@ -383,6 +387,8 @@ impl Tab {
             return false;
         }
         self.active_session = Some(session);
+        // A new pane hidden behind the focused one would never be seen.
+        self.focused = false;
         true
     }
 
@@ -399,6 +405,7 @@ impl Tab {
             return false;
         }
         self.active_session = Some(session);
+        self.focused = false;
         true
     }
 
@@ -432,7 +439,27 @@ impl Tab {
             Some(_) => self.active_session,
             None => None,
         };
+        // With one pane left there is nothing to hide.
+        if matches!(self.root, None | Some(Pane::Leaf { .. })) {
+            self.focused = false;
+        }
         true
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Enter or leave focus mode; returns whether it is on. A tab with a
+    /// single pane has nothing to put in the background and stays as it is.
+    pub fn toggle_focus(&mut self) -> bool {
+        self.set_focused(!self.focused)
+    }
+
+    pub fn set_focused(&mut self, focused: bool) -> bool {
+        let split = matches!(self.root, Some(Pane::Split { .. }));
+        self.focused = focused && split && self.active_session.is_some();
+        self.focused
     }
 
     pub fn is_empty(&self) -> bool {
@@ -444,6 +471,9 @@ impl Tab {
     }
 
     pub fn layout(&self, area: PaneGeometry) -> Vec<(SessionId, PaneGeometry)> {
+        if let Some(active) = self.active_session.filter(|_| self.focused) {
+            return vec![(active, area)];
+        }
         let mut panes = Vec::new();
         let mut dividers = Vec::new();
         if let Some(root) = self.root.as_ref() {
@@ -453,6 +483,9 @@ impl Tab {
     }
 
     pub fn dividers(&self, area: PaneGeometry) -> Vec<Divider> {
+        if self.focused {
+            return Vec::new();
+        }
         let mut panes = Vec::new();
         let mut dividers = Vec::new();
         if let Some(root) = self.root.as_ref() {
@@ -1081,6 +1114,37 @@ mod tests {
     }
 
     #[test]
+    fn focus_mode_fills_the_tab_with_the_active_pane() {
+        let area = PaneGeometry { x: 0, y: 0, cols: 100, rows: 40 };
+        let mut tab = Tab::new(session(1));
+        assert!(!tab.toggle_focus(), "a lone pane has nothing to hide");
+        tab.split_active(SplitDirection::Vertical, session(2));
+        tab.split_active(SplitDirection::Horizontal, session(3));
+        assert!(tab.toggle_focus());
+        assert_eq!(tab.layout(area), [(session(3), area)]);
+        assert!(tab.dividers(area).is_empty());
+
+        // Moving focus keeps the mode and brings the next pane to the front.
+        assert_eq!(tab.focus_next(), Some(session(1)));
+        assert_eq!(tab.layout(area), [(session(1), area)]);
+
+        // The background panes keep their place in the tree.
+        assert!(!tab.toggle_focus());
+        assert_eq!(tab.layout(area).len(), 3);
+
+        // A new split, or losing all but one pane, ends focus mode.
+        tab.toggle_focus();
+        tab.split_active(SplitDirection::Vertical, session(4));
+        assert!(!tab.is_focused());
+        tab.toggle_focus();
+        for id in [1, 2, 3] {
+            tab.remove_session(session(id));
+        }
+        assert!(!tab.is_focused());
+        assert_eq!(tab.layout(area), [(session(4), area)]);
+    }
+
+    #[test]
     fn an_invalid_move_keeps_the_source_session() {
         let id = session(1);
         let mut tabs = [
@@ -1088,6 +1152,7 @@ mod tests {
             Some(Tab {
                 root: None,
                 active_session: None,
+                focused: false,
             }),
         ];
         assert!(!move_session_between_tabs(&mut tabs, 0, 2, id));

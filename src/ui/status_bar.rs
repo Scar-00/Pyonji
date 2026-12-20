@@ -465,7 +465,13 @@ impl RenderOnce for SessionView {
                 let title = py.session_manager.session(id)?.title();
                 // Tab shortcuts are Lua callbacks the config binds, so there is
                 // no key to name here; say what a click does instead.
-                let tooltip = if panes > 1 {
+                let focused = tab.as_ref().is_some_and(|tab| tab.is_focused());
+                let tooltip = if focused {
+                    format!(
+                        "Tab {}: {title} · 1 of {panes} panes in focus · click to switch",
+                        i + 1
+                    )
+                } else if panes > 1 {
                     format!("Tab {}: {title} · {panes} panes · click to switch", i + 1)
                 } else {
                     format!("Tab {}: {title} · click to switch", i + 1)
@@ -532,14 +538,25 @@ impl RenderOnce for SessionView {
                                     .items_center()
                                     .gap_1()
                                     .text_size(px(12.))
-                                    .text_color(theme.text_muted)
+                                    // In focus mode the others are only
+                                    // hidden, so the chip keeps counting them
+                                    // and lights up to say so.
+                                    .text_color(if focused {
+                                        theme.accent
+                                    } else {
+                                        theme.text_muted
+                                    })
                                     .child(
                                         gpui_component::Icon::new(
                                             crate::assets::PyonjiAsset::Panes,
                                         )
                                         .size(px(14.)),
                                     )
-                                    .child(format!("{panes}")),
+                                    .child(if focused {
+                                        format!("1/{panes}")
+                                    } else {
+                                        format!("{panes}")
+                                    }),
                             )
                         })
                         .tooltip(move |window, cx| {

@@ -6,7 +6,7 @@ use std::{collections::HashMap, num::NonZero, path::Path};
 
 use crate::{
     pty::{Event, Pty, SshConnection},
-    renderer::{Color, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND},
+    renderer::{Color, TerminalColors},
     terminal::TerminalSession,
 };
 use vt100::Callbacks;
@@ -49,6 +49,9 @@ pub struct CB {
     proxy: Sender<Event>,
     /// Replies to queries (DSR, DA, ...) go back to the program as input.
     pty: Sender<Vec<u8>>,
+    /// What colour queries are answered with; the app's colours, handed in
+    /// before each chunk is parsed.
+    colors: TerminalColors,
 }
 
 impl CB {
@@ -69,7 +72,7 @@ impl CB {
         }
     }
 
-    fn osc_reply(params: &[&[u8]]) -> Option<String> {
+    fn osc_reply(colors: &TerminalColors, params: &[&[u8]]) -> Option<String> {
         let reply = |code: &str, color: Color| {
             let [r, g, b, _] = color.inner();
             format!("\x1b]{code};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\")
@@ -81,7 +84,7 @@ impl CB {
                 .iter()
                 .filter(|[_, spec]| *spec == b"?")
                 .filter_map(|[index, _]| std::str::from_utf8(index).ok()?.parse::<u8>().ok())
-                .map(|idx| reply(&format!("4;{idx}"), vt100::Color::Idx(idx).into()))
+                .map(|idx| reply(&format!("4;{idx}"), colors.indexed(idx)))
                 .collect(),
             [code @ (b"10" | b"11"), specs @ ..] => {
                 let first = if *code == b"10" { 10 } else { 11 };
@@ -90,8 +93,8 @@ impl CB {
                     .zip(first..)
                     .filter(|&(spec, _)| *spec == b"?")
                     .filter_map(|(_, code)| match code {
-                        10 => Some(reply("10", DEFAULT_FOREGROUND)),
-                        11 => Some(reply("11", DEFAULT_BACKGROUND)),
+                        10 => Some(reply("10", colors.foreground)),
+                        11 => Some(reply("11", colors.background)),
                         _ => None,
                     })
                     .collect()
@@ -238,7 +241,7 @@ impl Callbacks for CB {
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
-        if let Some(reply) = Self::osc_reply(params) {
+        if let Some(reply) = Self::osc_reply(&self.colors, params) {
             self.reply(reply);
         }
     }
@@ -283,6 +286,7 @@ impl SessionManager {
                         id,
                         proxy: self.proxy.clone(),
                         pty: writer,
+                        colors: TerminalColors::DEFAULT,
                     },
                 ),
                 title: "cmd".into(),
@@ -320,6 +324,7 @@ impl SessionManager {
                         id,
                         proxy: self.proxy.clone(),
                         pty: writer,
+                        colors: TerminalColors::DEFAULT,
                     },
                 ),
                 title: "ssh".into(),
@@ -337,10 +342,11 @@ impl SessionManager {
         self.sessions.remove(&id);
     }
 
-    pub fn update_session(&mut self, id: SessionId, data: &[u8]) {
+    pub fn update_session(&mut self, id: SessionId, data: &[u8], colors: &TerminalColors) {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
+        session.vt.callbacks_mut().colors = *colors;
         // Grid coordinates stop referring to the selected text after output changes.
         // Clearing prevents Copy from silently copying a different command result.
         session.selection = None;
@@ -398,6 +404,7 @@ mod tests {
             id: SessionId(0),
             proxy,
             pty,
+            colors: TerminalColors::DEFAULT,
         };
         let mut vt = vt100::Parser::new_with_callbacks(
             NonZero::new(24).unwrap(),
@@ -478,7 +485,7 @@ mod tests {
             ["\x1b]11;rgb:1818/1818/1818\x1b\\"]
         );
         // Palette entries come from the same lookup the renderer uses.
-        let [r, g, b, _] = Color::from(vt100::Color::Idx(1)).inner();
+        let [r, g, b, _] = TerminalColors::DEFAULT.indexed(1).inner();
         assert_eq!(
             replies_to(b"\x1b]4;1;?;196;?\x07"),
             [format!(

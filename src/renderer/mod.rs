@@ -26,8 +26,76 @@ use crate::terminal::{Divider, PaneGeometry, SplitDirection};
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Color([u8; 4]);
 
-pub const DEFAULT_FOREGROUND: Color = Color([0xc6, 0xd0, 0xf5, 0xFF]);
-pub const DEFAULT_BACKGROUND: Color = Color([0x18, 0x18, 0x18, 0xFF]);
+/// The colours programs draw with when they name none, or one of the 16
+/// ANSI colours, plus the cursor and selection. Set from the config's
+/// `colors`; the app owns them and hands them to the renderer each frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalColors {
+    pub foreground: Color,
+    pub background: Color,
+    pub cursor: Color,
+    pub selection_foreground: Color,
+    pub selection_background: Color,
+    pub ansi: [Color; 16],
+}
+
+impl TerminalColors {
+    pub const DEFAULT: Self = Self {
+        foreground: Color([0xc6, 0xd0, 0xf5, 0xFF]),
+        background: Color([0x18, 0x18, 0x18, 0xFF]),
+        cursor: Color([0xdc, 0xdc, 0xdc, 0xFF]),
+        selection_foreground: Color([0x18, 0x18, 0x18, 0xFF]),
+        selection_background: Color([0xc9, 0xa7, 0xe8, 0xFF]),
+        ansi: [
+            Color([0x36, 0x38, 0x4a, 0xFF]),
+            Color([0xd4, 0x6c, 0x8a, 0xFF]),
+            Color([0x82, 0xb8, 0x7e, 0xFF]),
+            Color([0xd9, 0xb8, 0x8a, 0xFF]),
+            Color([0x6c, 0x8c, 0xd8, 0xFF]),
+            Color([0xc8, 0x96, 0xc8, 0xFF]),
+            Color([0x72, 0xb4, 0xa8, 0xFF]),
+            Color([0x94, 0x9c, 0xb4, 0xFF]),
+            Color([0x48, 0x4b, 0x5e, 0xFF]),
+            Color([0xd4, 0x6c, 0x8a, 0xFF]),
+            Color([0x82, 0xb8, 0x7e, 0xFF]),
+            Color([0xd9, 0xb8, 0x8a, 0xFF]),
+            Color([0x6c, 0x8c, 0xd8, 0xFF]),
+            Color([0xc8, 0x96, 0xc8, 0xFF]),
+            Color([0x72, 0xb4, 0xa8, 0xFF]),
+            Color([0x88, 0x8f, 0xa8, 0xFF]),
+        ],
+    };
+
+    /// The colour a cell names; `Default` is the background, since that is
+    /// what it means for every attribute except the foreground.
+    #[inline]
+    pub fn resolve(&self, color: vt100::Color) -> Color {
+        match color {
+            vt100::Color::Idx(idx) => self.indexed(idx),
+            vt100::Color::Rgb(r, g, b) => Color::rgb(r, g, b),
+            vt100::Color::Default => self.background,
+        }
+    }
+
+    /// One of the 256 indexed colours: the configured 16, then the fixed
+    /// 6x6x6 cube and grey ramp.
+    pub fn indexed(&self, idx: u8) -> Color {
+        if idx < 16 {
+            return self.ansi[usize::from(idx)];
+        }
+        if (16..=231).contains(&idx) {
+            let n = idx - 16;
+            let step = [0, 95, 135, 175, 215, 255];
+            return Color::rgb(
+                step[usize::from(n / 36)],
+                step[usize::from((n % 36) / 6)],
+                step[usize::from(n % 6)],
+            );
+        }
+        let gray = 8u8.saturating_add((idx - 232).saturating_mul(10));
+        Color::rgb(gray, gray, gray)
+    }
+}
 
 #[allow(unused)]
 impl Color {
@@ -52,6 +120,23 @@ impl Color {
         ])
     }
 
+    /// `#rgb`, `#rrggbb` or `#rrggbbaa`; the `#` may be left out.
+    pub fn parse_hex(text: &str) -> Option<Self> {
+        let hex = text.trim();
+        let hex = hex.strip_prefix('#').unwrap_or(hex);
+        if !hex.is_ascii() {
+            return None;
+        }
+        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+        let nibble = |i: usize| u8::from_str_radix(&hex[i..=i], 16).ok().map(|v| v * 0x11);
+        match hex.len() {
+            3 => Some(Self([nibble(0)?, nibble(1)?, nibble(2)?, 0xFF])),
+            6 => Some(Self([byte(0)?, byte(2)?, byte(4)?, 0xFF])),
+            8 => Some(Self([byte(0)?, byte(2)?, byte(4)?, byte(6)?])),
+            _ => None,
+        }
+    }
+
     pub fn to_wgpu(self) -> wgpu::Color {
         let [r, g, b, a] = self.0;
         wgpu::Color {
@@ -68,16 +153,6 @@ fn fade(color: Color, toward: Color, amount: f32) -> Color {
     let [tr, tg, tb, _] = toward.0;
     let mix = |c: u8, t: u8| (f32::from(c) + (f32::from(t) - f32::from(c)) * amount).round() as u8;
     Color([mix(r, tr), mix(g, tg), mix(b, tb), a])
-}
-
-impl From<vt100::Color> for Color {
-    fn from(value: vt100::Color) -> Self {
-        match value {
-            vt100::Color::Idx(idx) => ansi_index_to_rgb(idx),
-            vt100::Color::Rgb(r, g, b) => Self([r, g, b, 0xFF]),
-            vt100::Color::Default => DEFAULT_BACKGROUND,
-        }
-    }
 }
 
 pub struct Renderer {
@@ -104,7 +179,7 @@ pub struct Pane<'a> {
 pub struct Chrome<'a> {
     pub divider: [u8; 4],
     pub divider_active: [u8; 4],
-    pub cursor: [u8; 4],
+    pub colors: TerminalColors,
     pub active_dividers: &'a [Divider],
     pub dim: f32,
 }
@@ -254,7 +329,7 @@ impl Renderer {
                 let left = cell_width * (f32::from(pane.geometry.x) + f32::from(col));
                 let bottom = self.line_height * (f32::from(pane.geometry.y) + f32::from(row) + 1.0);
                 let cell_w = cell_width;
-                let [r, g, b, _] = chrome.cursor;
+                let [r, g, b, _] = chrome.colors.cursor.inner();
                 let color = [r, g, b, 110];
                 let line_w = (1.0 / size[0].max(1) as f32) * 2.0;
                 let line_h = (1.0 / size[1].max(1) as f32) * 2.0;
@@ -290,7 +365,7 @@ impl Renderer {
                         (self.line_height * 0.1) / size[1] as f32,
                     ],
                 };
-                let [r, g, b, _] = chrome.cursor;
+                let [r, g, b, _] = chrome.colors.cursor.inner();
                 self.background_renderer
                     .add_rect(x, y, w, h, [r, g, b, 140]);
             }
@@ -406,7 +481,7 @@ impl Renderer {
                     ops: Operations {
                         // The space past the last column dims with the cells.
                         load: LoadOp::Clear(
-                            fade(DEFAULT_BACKGROUND, Color::rgb(0, 0, 0), chrome.dim).to_wgpu(),
+                            fade(chrome.colors.background, Color::rgb(0, 0, 0), chrome.dim).to_wgpu(),
                         ),
                         store: StoreOp::Store,
                     },
@@ -533,6 +608,7 @@ fn build_block<'b>(
     arena: &'b Bump,
 ) -> Chunk<'b> {
     let pane = block.pane;
+    let colors = &ctx.chrome.colors;
     let (_, cols) = pane.screen.size();
     let mut backgrounds = BumpVec::new_in(arena);
     let mut text = glyphs.row_builder(ctx.screen_size, arena);
@@ -574,13 +650,13 @@ fn build_block<'b>(
             }
 
             let (fg_color, bg_color) = if selected {
-                (Color::rgb(24, 24, 24), Color::rgb(201, 167, 232))
+                (colors.selection_foreground, colors.selection_background)
             } else {
                 let fg_color = match cell.fgcolor() {
-                    vt100::Color::Default => DEFAULT_FOREGROUND,
-                    x => Color::from(x),
+                    vt100::Color::Default => colors.foreground,
+                    x => colors.resolve(x),
                 };
-                let bg_color = Color::from(cell.bgcolor());
+                let bg_color = colors.resolve(cell.bgcolor());
                 if cell.inverse() {
                     (bg_color, fg_color)
                 } else {
@@ -589,7 +665,7 @@ fn build_block<'b>(
             };
             let x = ctx.cell_width * (f32::from(pane.geometry.x) + f32::from(col));
             // The clear is the default background, faded the same way.
-            if bg_color != DEFAULT_BACKGROUND {
+            if bg_color != colors.background {
                 let [x, y] = ndc([x, y], ctx.size);
                 let bg_color = fade(bg_color, Color::rgb(0, 0, 0), ctx.chrome.dim);
                 let [w, h] = ctx.cell_ndc;
@@ -606,7 +682,7 @@ fn build_block<'b>(
                 // Toward the background, not the default foreground:
                 // most text already is the default foreground, so
                 // fading toward it would leave the pane unchanged.
-                fade(fg_color, DEFAULT_BACKGROUND, 0.18)
+                fade(fg_color, colors.background, 0.18)
             } else {
                 fg_color
             };
@@ -627,44 +703,6 @@ fn ndc(pos: [f32; 2], size: [u32; 2]) -> [f32; 2] {
         (x / size[0] as f32) * 2.0 - 1.0,
         1.0 - (y / size[1] as f32) * 2.0,
     ]
-}
-
-fn ansi_index_to_rgb(idx: u8) -> Color {
-    const BASE16: [(u8, u8, u8); 16] = [
-        (0x36, 0x38, 0x4a),
-        (0xd4, 0x6c, 0x8a),
-        (0x82, 0xb8, 0x7e),
-        (0xd9, 0xb8, 0x8a),
-        (0x6c, 0x8c, 0xd8),
-        (0xc8, 0x96, 0xc8),
-        (0x72, 0xb4, 0xa8),
-        (0x94, 0x9c, 0xb4),
-        (0x48, 0x4b, 0x5e),
-        (0xd4, 0x6c, 0x8a),
-        (0x82, 0xb8, 0x7e),
-        (0xd9, 0xb8, 0x8a),
-        (0x6c, 0x8c, 0xd8),
-        (0xc8, 0x96, 0xc8),
-        (0x72, 0xb4, 0xa8),
-        (0x88, 0x8f, 0xa8),
-    ];
-
-    if idx < 16 {
-        let rgb = BASE16[idx as usize];
-        return Color::rgb(rgb.0, rgb.1, rgb.2);
-    }
-
-    if (16..=231).contains(&idx) {
-        let n = idx - 16;
-        let r = n / 36;
-        let g = (n % 36) / 6;
-        let b = n % 6;
-        let step = [0, 95, 135, 175, 215, 255];
-        return Color::rgb(step[r as usize], step[g as usize], step[b as usize]);
-    }
-
-    let gray = 8u8.saturating_add((idx - 232).saturating_mul(10));
-    Color::rgb(gray, gray, gray)
 }
 
 #[cfg(test)]
@@ -691,11 +729,11 @@ mod tests {
     #[test]
     fn ansi_palette_spot_checks() {
         // 6x6x6 cube corners.
-        assert_eq!(ansi_index_to_rgb(16).inner(), [0, 0, 0, 0xFF]);
-        assert_eq!(ansi_index_to_rgb(231).inner(), [255, 255, 255, 0xFF]);
-        assert_eq!(ansi_index_to_rgb(196).inner(), [255, 0, 0, 0xFF]);
+        assert_eq!(TerminalColors::DEFAULT.indexed(16).inner(), [0, 0, 0, 0xFF]);
+        assert_eq!(TerminalColors::DEFAULT.indexed(231).inner(), [255, 255, 255, 0xFF]);
+        assert_eq!(TerminalColors::DEFAULT.indexed(196).inner(), [255, 0, 0, 0xFF]);
         // Grayscale ramp ends.
-        assert_eq!(ansi_index_to_rgb(232).inner(), [8, 8, 8, 0xFF]);
-        assert_eq!(ansi_index_to_rgb(255).inner(), [238, 238, 238, 0xFF]);
+        assert_eq!(TerminalColors::DEFAULT.indexed(232).inner(), [8, 8, 8, 0xFF]);
+        assert_eq!(TerminalColors::DEFAULT.indexed(255).inner(), [238, 238, 238, 0xFF]);
     }
 }

@@ -53,6 +53,7 @@ use smallvec::{SmallVec, smallvec};
 use tracing_subscriber::prelude::*;
 
 use crate::config::LuaAction;
+use crate::renderer::TerminalColors;
 use crate::logging::LogEmitter;
 use crate::logging::ResultLogExt as _;
 use crate::logging::TracingLogSubscriber;
@@ -150,6 +151,8 @@ struct Pyonji {
 
     //workspace
     session_manager: SessionManager,
+    /// The grid's colours, from the config's `colors`.
+    pub terminal_colors: TerminalColors,
     tabs: [Option<TerminalTab>; 9],
     current_tab: Option<usize>,
     detached_sessions: Vec<SessionId>,
@@ -232,6 +235,7 @@ impl Pyonji {
             focus_handle,
 
             session_manager: SessionManager::new(tx.clone()),
+            terminal_colors: TerminalColors::DEFAULT,
             tabs: array::from_fn(|_| None),
             current_tab: Some(0),
             detached_sessions: vec![],
@@ -364,7 +368,7 @@ impl Pyonji {
                         Event::Data(id, data, stamp) => {
                             stamp.record_since("event.data.queue_latency");
                             profile_scope!("event.data.handle");
-                            this.session_manager.update_session(id, &data);
+                            this.session_manager.update_session(id, &data, &this.terminal_colors);
                             profile_count!("event.data.notify");
                             cx.notify();
                         }
@@ -1391,6 +1395,37 @@ impl Pyonji {
         if tab.set_active_session(id) {
             self.wheel_remainder = 0.0;
         }
+    }
+
+    /// Move focus to the next pane of the current tab. In focus mode the
+    /// pane it lands on takes over the screen.
+    pub fn focus_next_pane(&mut self, cx: &mut Context<Self>) -> Option<SessionId> {
+        let current = self.current_tab?;
+        let tab = self.tabs[current].as_mut()?;
+        let next = tab.focus_next();
+        if tab.is_focused() {
+            self.wheel_remainder = 0.0;
+            self.resize_tab(current, cx);
+        }
+        cx.notify();
+        next
+    }
+
+    /// Toggle focus mode on the current tab: the focused pane fills the
+    /// screen and the tab's other panes go to the background. Returns
+    /// whether the tab is now in focus mode.
+    pub fn toggle_pane_focus(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(current) = self.current_tab else {
+            return false;
+        };
+        let Some(tab) = self.tabs[current].as_mut() else {
+            return false;
+        };
+        let focused = tab.toggle_focus();
+        self.wheel_remainder = 0.0;
+        self.resize_tab(current, cx);
+        cx.notify();
+        focused
     }
 }
 

@@ -29,7 +29,7 @@ use wgpu::{
 
 use crate::{
     profiling,
-    renderer::{Chrome, Pane, Renderer, resolve_family},
+    renderer::{Chrome, Pane, Renderer, TerminalColors, resolve_family},
     terminal::{CursorState, PaneGeometry, Selection, cursor_style_in},
 };
 
@@ -388,7 +388,7 @@ const LIGATURE_FAMILY: &str = "Cascadia Code";
 const CHROME: Chrome<'static> = Chrome {
     divider: [80, 80, 80, 255],
     divider_active: [160, 160, 160, 255],
-    cursor: [255, 255, 255, 255],
+    colors: TerminalColors::DEFAULT,
     active_dividers: &[],
     dim: 0.0,
 };

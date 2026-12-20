@@ -422,11 +422,16 @@ fn builtins() -> Vec<Command> {
             Origin::Panes,
             "Move the focus to the next pane",
             |_, py: &mut Pyonji, _: &mut Window, cx: &mut Context<Pyonji>| {
-                let Some(current) = py.current_tab else {
-                    return;
-                };
-                py.tabs[current].as_mut().and_then(|tab| tab.focus_next());
-                cx.notify();
+                py.focus_next_pane(cx);
+            },
+        ),
+        Command::new(
+            "focus-pane",
+            [],
+            Origin::Panes,
+            "Toggle focus mode: the focused pane fills the tab, the others wait behind it",
+            |_, py: &mut Pyonji, _: &mut Window, cx: &mut Context<Pyonji>| {
+                py.toggle_pane_focus(cx);
             },
         ),
         Command::new(

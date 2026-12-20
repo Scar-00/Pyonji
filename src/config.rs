@@ -1,4 +1,5 @@
 use crate::pty::{Event as PtyEvent, SshConnection};
+use crate::renderer::{Color, TerminalColors};
 use crate::terminal::{SessionId, SplitDirection};
 use crate::ui::OverlayScreen;
 use crate::util::UnsafeRefMut;
@@ -17,8 +18,10 @@ use std::str::FromStr;
 use std::thread;
 
 pub(crate) const DEFAULT_CONFIG: &str = include_str!("../resources/default.lua");
-pub const LUA_MODULES: &[(&str, &str)] =
-    &[("lua.keybind", include_str!("../resources/lua/keybind.lua"))];
+pub const LUA_MODULES: &[(&str, &str)] = &[
+    ("lua.keybind", include_str!("../resources/lua/keybind.lua")),
+    ("lua.themes", include_str!("../resources/lua/themes.lua")),
+];
 
 #[allow(dead_code)]
 pub struct LuaAction {
@@ -143,6 +146,8 @@ impl LuaUserData for LuaProxy {
             let default_cwd: Option<Option<String>> =
                 config_option_value(lua, &table, "default_cwd");
             let ssh_sessions = util::collect_ssh_sessions(lua, &table);
+            let colors = config_value::<LuaTable>(lua, &table, "colors")
+                .map(|colors| terminal_colors(lua, &colors, this.py.terminal_colors));
 
             if let Some(size) = font_size.filter(|size| *size > 0.0) {
                 this.py.font_size = size;
@@ -161,6 +166,10 @@ impl LuaUserData for LuaProxy {
             }
             if let Some(sessions) = ssh_sessions {
                 this.py.ssh_sessions = sessions;
+            }
+            if let Some(colors) = colors {
+                this.py.terminal_colors = colors;
+                this.cx.as_ctx().notify();
             }
             if let Some(editor) = config_option_value::<String>(lua, &table, "editor") {
                 this.py.editor = editor;
@@ -345,12 +354,12 @@ impl LuaUserData for LuaProxy {
         });
         methods.add_function("focus_next_pane", |lua, this: Option<LuaAnyUserData>| {
             callable_action!(lua, this => |this: &mut Self| -> LuaResult<Option<SessionId>> {
-                let Some(current) = this.py.current_tab else {
-                    return Ok(None);
-                };
-                let res = this.py.tabs[current].as_mut().and_then(|tab| tab.focus_next());
-                this.cx.as_ctx().notify();
-                Ok(res)
+                Ok(this.py.focus_next_pane(&mut this.cx.as_ctx()))
+            })
+        });
+        methods.add_function("focus_pane", |lua, this: Option<LuaAnyUserData>| {
+            callable_action!(lua, this => |this: &mut Self| -> LuaResult<bool> {
+                Ok(this.py.toggle_pane_focus(&mut this.cx.as_ctx()))
             })
         });
         methods.add_function("detach", |lua, this: Option<LuaAnyUserData>| {
@@ -485,6 +494,13 @@ impl LuaUserData for LuaProxy {
         });
         fields.add_field_method_get("current_tab", |_, this| Ok(this.py.current_tab));
         fields.add_field_method_get("active_session", |_, this| Ok(this.py.active_session()));
+        fields.add_field_method_get("pane_focused", |_, this| {
+            Ok(this
+                .py
+                .current_tab
+                .and_then(|tab| this.py.tabs[tab].as_ref())
+                .is_some_and(|tab| tab.is_focused()))
+        });
         fields.add_field_method_get("tab_count", |_, this| {
             Ok(this.py.tabs.iter().flatten().count())
         });
@@ -516,6 +532,101 @@ impl LuaUserData for LuaProxy {
             Ok(outer)
         });
     }
+}
+
+/// The 16 ANSI colours by the names terminal themes give them.
+const ANSI_NAMES: [&str; 16] = [
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "white",
+    "bright_black",
+    "bright_red",
+    "bright_green",
+    "bright_yellow",
+    "bright_blue",
+    "bright_magenta",
+    "bright_cyan",
+    "bright_white",
+];
+
+/// A colour from the config: `"#rrggbb"`, `"#rgb"`, `"#rrggbbaa"`, or an
+/// integer `0xrrggbb`.
+struct ConfigColor(Color);
+
+impl FromLua for ConfigColor {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        match &value {
+            LuaValue::String(text) => {
+                let text = text.to_str()?;
+                Color::parse_hex(&text).map(Self).ok_or_else(|| {
+                    LuaError::runtime(format!(
+                        "`{text}` is not a colour (expected \"#rrggbb\", \"#rgb\" or \"#rrggbbaa\")"
+                    ))
+                })
+            }
+            LuaValue::Integer(rgb) if (0..=0xff_ffff).contains(rgb) => {
+                let [_, r, g, b] = (*rgb as u32).to_be_bytes();
+                Ok(Self(Color::rgb(r, g, b)))
+            }
+            _ => Err(LuaError::runtime(format!(
+                "expected a colour like \"#rrggbb\", got {}",
+                value.type_name()
+            ))),
+        }
+    }
+}
+
+/// `base` with every colour `table` sets replaced. Bad entries are reported
+/// and skipped, so one typo doesn't throw the rest of the palette away.
+fn terminal_colors(lua: &Lua, table: &LuaTable, base: TerminalColors) -> TerminalColors {
+    let mut colors = base;
+    for pair in table.pairs::<LuaValue, LuaValue>() {
+        let Ok((key, _)) = pair else { continue };
+        let Some(key) = key.as_string().and_then(|key| key.to_str().ok().map(|k| k.to_owned()))
+        else {
+            tracing::error!(?key, "`colors` keys must be names");
+            continue;
+        };
+        let full_key = format!("colors.{key}");
+        let slot = match key.as_str() {
+            "foreground" => &mut colors.foreground,
+            "background" => &mut colors.background,
+            "cursor" => &mut colors.cursor,
+            "selection_foreground" => &mut colors.selection_foreground,
+            "selection_background" => &mut colors.selection_background,
+            "ansi" => {
+                let Some(ansi) = config_value::<Vec<LuaValue>>(lua, table, "ansi") else {
+                    continue;
+                };
+                if ansi.len() > 16 {
+                    tracing::error!(len = ansi.len(), "`colors.ansi` has more than 16 entries");
+                }
+                for (index, value) in ansi.into_iter().take(16).enumerate() {
+                    let key = format!("colors.ansi[{}]", index + 1);
+                    if let Some(ConfigColor(color)) = resolve_value(lua, value, &key) {
+                        colors.ansi[index] = color;
+                    }
+                }
+                continue;
+            }
+            name => match ANSI_NAMES.iter().position(|ansi| *ansi == name) {
+                Some(index) => &mut colors.ansi[index],
+                None => {
+                    tracing::error!(key = full_key, "unknown terminal colour, ignoring");
+                    continue;
+                }
+            },
+        };
+        if let Some(ConfigColor(color)) = config_value(lua, table, &key) {
+            *slot = color;
+        }
+    }
+    colors
 }
 
 fn config_value<T: FromLua>(lua: &Lua, table: &LuaTable, key: &str) -> Option<T> {
@@ -632,6 +743,8 @@ fn load_file(this: &mut Pyonji, window: &mut Window, cx: &mut Context<Pyonji>) -
         .context(format!("failed to create default config at {path:?}"))?;
 
     cx.clear_key_bindings();
+    // Colours the config no longer sets go back to their defaults.
+    this.terminal_colors = TerminalColors::DEFAULT;
     Pyonji::init(cx);
     gpui_component::init(cx);
     crate::ui::Theme::apply_component_theme(window, cx);
@@ -868,5 +981,87 @@ impl FromLua for ConfigKeyBinding {
     fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
         let binding = value.as_string().context("not a string")?;
         Ok(Self::parse(binding.to_str()?)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn colors_from(source: &str) -> TerminalColors {
+        let lua = Lua::new();
+        let table: LuaTable = lua.load(source).eval().unwrap();
+        terminal_colors(&lua, &table, TerminalColors::DEFAULT)
+    }
+
+    #[test]
+    fn colors_set_only_the_entries_they_name() {
+        let colors = colors_from(
+            r##"{
+                foreground = "#ffffff",
+                background = 0x102030,
+                cursor = function() return "#f00" end,
+                bright_red = "#12345678",
+            }"##,
+        );
+        assert_eq!(colors.foreground, Color::rgb(0xff, 0xff, 0xff));
+        assert_eq!(colors.background, Color::rgb(0x10, 0x20, 0x30));
+        assert_eq!(colors.cursor, Color::rgb(0xff, 0, 0));
+        assert_eq!(colors.ansi[9], Color::rgba(0x12, 0x34, 0x56, 0x78));
+        assert_eq!(colors.ansi[1], TerminalColors::DEFAULT.ansi[1]);
+        assert_eq!(
+            colors.selection_background,
+            TerminalColors::DEFAULT.selection_background
+        );
+    }
+
+    #[test]
+    fn every_bundled_theme_sets_each_colour_validly() {
+        let lua = Lua::new();
+        let source = LUA_MODULES
+            .iter()
+            .find(|(name, _)| *name == "lua.themes")
+            .unwrap()
+            .1;
+        let themes: LuaTable = lua.load(source).eval().unwrap();
+        for pair in themes.pairs::<String, LuaTable>() {
+            let (name, theme) = pair.unwrap();
+            let ansi: Vec<String> = theme.get("ansi").unwrap();
+            assert_eq!(ansi.len(), 16, "{name} needs 16 ANSI colours");
+            for key in [
+                "foreground",
+                "background",
+                "cursor",
+                "selection_foreground",
+                "selection_background",
+            ] {
+                let value: String = theme.get(key).unwrap();
+                assert!(Color::parse_hex(&value).is_some(), "{name}.{key} = {value}");
+            }
+            for value in &ansi {
+                assert!(Color::parse_hex(value).is_some(), "{name}.ansi has {value}");
+            }
+        }
+        let pyonji: LuaTable = themes.get("pyonji").unwrap();
+        assert_eq!(
+            terminal_colors(&lua, &pyonji, TerminalColors::DEFAULT),
+            TerminalColors::DEFAULT,
+            "the `pyonji` theme is the built-in default"
+        );
+    }
+
+    #[test]
+    fn the_ansi_list_fills_in_order_and_bad_entries_are_skipped() {
+        let colors = colors_from(
+            r##"{
+                ansi = { "#000000", "not a colour", "#00ff00" },
+                foreground = "#zzzzzz",
+                no_such_colour = "#ffffff",
+            }"##,
+        );
+        assert_eq!(colors.ansi[0], Color::rgb(0, 0, 0));
+        assert_eq!(colors.ansi[1], TerminalColors::DEFAULT.ansi[1]);
+        assert_eq!(colors.ansi[2], Color::rgb(0, 0xff, 0));
+        assert_eq!(colors.foreground, TerminalColors::DEFAULT.foreground);
     }
 }

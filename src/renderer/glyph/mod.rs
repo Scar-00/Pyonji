@@ -314,6 +314,7 @@ impl TerminalRenderer {
         .format(Format::Alpha)
         .offset(offset)
         .transform(None)
+        .embolden(0.0)
         .render(&mut scaler, id)
     }
 

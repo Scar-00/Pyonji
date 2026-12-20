@@ -333,7 +333,7 @@ impl Terminal {
         let chrome = Chrome {
             divider: rgba_bytes(theme.split_divider),
             divider_active: rgba_bytes(theme.split_divider_active),
-            cursor: rgba_bytes(theme.cursor),
+            colors: pyonji.terminal_colors,
             active_dividers: &active_dividers,
             dim: if self.dimmed {
                 theme.overlay_backdrop.alpha

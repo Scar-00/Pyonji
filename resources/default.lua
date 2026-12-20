@@ -7,6 +7,33 @@
 
 ---@alias Value<T> T | fun(): T
 
+---A colour: "#rrggbb", "#rgb", "#rrggbbaa", or an integer like 0x1e1e2e.
+---@alias Color string | integer
+
+---@class TerminalColors
+---@field foreground ?Value<Color> Text drawn in the default colour.
+---@field background ?Value<Color> The grid's default background.
+---@field cursor ?Value<Color> The cursor.
+---@field selection_foreground ?Value<Color> Text of selected cells.
+---@field selection_background ?Value<Color> Fill behind selected cells.
+---@field ansi ?Value<Color>[] The 16 ANSI colours in order: black, red, ..., bright_white.
+---@field black ?Value<Color>
+---@field red ?Value<Color>
+---@field green ?Value<Color>
+---@field yellow ?Value<Color>
+---@field blue ?Value<Color>
+---@field magenta ?Value<Color>
+---@field cyan ?Value<Color>
+---@field white ?Value<Color>
+---@field bright_black ?Value<Color>
+---@field bright_red ?Value<Color>
+---@field bright_green ?Value<Color>
+---@field bright_yellow ?Value<Color>
+---@field bright_blue ?Value<Color>
+---@field bright_magenta ?Value<Color>
+---@field bright_cyan ?Value<Color>
+---@field bright_white ?Value<Color>
+
 ---@alias BindFn
 ---| fun(self: Pyonji, binding: string, action: function)
 
@@ -19,6 +46,7 @@
 ---@field fullscreen ?Value<boolean> Start in fullscreen.
 ---@field default_cwd ?Value<string> Directory new sessions start in.
 ---@field ssh_sessions ?SshSession[] SSH targets to offer in the palette.
+---@field colors ?TerminalColors The terminal's colours; any left out keep their current value.
 
 ---@class Pyonji
 ---@field current_tab integer Index of the tab in front (0-based).
@@ -54,6 +82,8 @@
 ---@field next_tab fun(self: Pyonji): integer Go to the next tab; returns its index.
 ---@field prev_tab fun(self: Pyonji): integer Go to the previous tab; returns its index.
 ---@field focus_next_pane fun(self: Pyonji): integer? Move focus to the next pane; returns its session id.
+---@field focus_pane fun(self: Pyonji): boolean Toggle focus mode: the focused pane fills the tab and the others wait in the background. Returns whether it is on.
+---@field pane_focused boolean Whether the current tab is in focus mode.
 ---@field write fun(self: Pyonji, session: integer, text: string): boolean Send `text` to a session as if typed.
 ---@field reload_config fun(self: Pyonji) Read init.lua from disk again.
 ---@field toggle_fullscreen fun(self: Pyonji): boolean Enter or leave fullscreen; returns the new state.
@@ -76,6 +106,21 @@ py:config({
     ssh_sessions = {
         -- { name = "server", user_name = "root", ip = "192.168.1.100" }
     },
+    -- Terminal colours. Set any subset; the rest keep their defaults.
+    -- Bundled schemes: colors = require("lua.themes").catppuccin_mocha
+    -- (also tokyo_night, gruvbox_dark, dracula, nord, one_dark,
+    -- solarized_dark, rose_pine, catppuccin_latte, pyonji).
+    -- colors = {
+    --     foreground = "#c6d0f5",
+    --     background = "#181818",
+    --     cursor = "#dcdcdc",
+    --     selection_foreground = "#181818",
+    --     selection_background = "#c9a7e8",
+    --     red = "#d46c8a",
+    --     bright_blue = "#6c8cd8",
+    --     -- or all 16 at once, black through bright_white:
+    --     -- ansi = { "#36384a", "#d46c8a", ... },
+    -- },
 });
 
 -- Open Commands with this shortcut. Remap it here.
@@ -88,6 +133,10 @@ py:bind('<ctrl-shift>p', py.open_palette());
 --  * py.method(...) returns a callback instead, which can be used with py:bind
 py:bind({ "ctrl", "shift" }, "F", py.open_palette());
 py:bind({ "ctrl", "shift" }, "S", py.open_sessions());
+
+-- Focus mode: the focused pane takes the whole tab, the others wait behind
+-- it. Moving to the next pane brings that one to the front instead.
+py:bind('<ctrl-b> z', py.focus_pane());
 
 -- Commands, copy, and paste have default shortcuts. Add a sequence if preferred:
 py:bind('<ctrl-b> p', py.open_palette());

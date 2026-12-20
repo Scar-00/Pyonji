@@ -318,7 +318,10 @@ mod imp {
         );
 
         entries.sort_by(|a, b| b.1.sum.cmp(&a.1.sum));
-        let times: Vec<_> = entries.iter().filter(|(_, e)| e.kind == Kind::Time).collect();
+        let times: Vec<_> = entries
+            .iter()
+            .filter(|(_, e)| e.kind == Kind::Time)
+            .collect();
         if !times.is_empty() {
             let _ = writeln!(
                 out,
@@ -343,7 +346,10 @@ mod imp {
             }
         }
 
-        let values: Vec<_> = entries.iter().filter(|(_, e)| e.kind == Kind::Value).collect();
+        let values: Vec<_> = entries
+            .iter()
+            .filter(|(_, e)| e.kind == Kind::Value)
+            .collect();
         if !values.is_empty() {
             let _ = writeln!(
                 out,
@@ -365,7 +371,10 @@ mod imp {
             }
         }
 
-        let counts: Vec<_> = entries.iter().filter(|(_, e)| e.kind == Kind::Count).collect();
+        let counts: Vec<_> = entries
+            .iter()
+            .filter(|(_, e)| e.kind == Kind::Count)
+            .collect();
         if !counts.is_empty() {
             let _ = writeln!(out, "{:<34} {:>12} {:>12}", "counter", "total", "per sec");
             for (name, e) in counts {
