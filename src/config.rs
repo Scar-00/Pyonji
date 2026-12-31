@@ -1,4 +1,4 @@
-use crate::client::RemoteServer;
+use crate::client::Server;
 use crate::Event;
 use crate::renderer::{Color, TerminalColors};
 use crate::terminal::{SessionId, SplitDirection};
@@ -181,9 +181,6 @@ impl LuaUserData for LuaProxy {
             if let Some(servers) = servers {
                 this.py.servers = servers;
             }
-            if let Some(listen) = config_option_value::<String>(lua, &table, "server_listen") {
-                this.py.server_listen = listen;
-            }
             if let Some(colors) = colors {
                 this.py.terminal_colors = colors;
                 this.cx.as_ctx().notify();
@@ -191,9 +188,8 @@ impl LuaUserData for LuaProxy {
             if let Some(editor) = config_option_value::<String>(lua, &table, "editor") {
                 this.py.editor = editor;
             }
-            if let Some(shell) = config_option_value::<String>(lua, &table, "shell") {
-                this.py.desired_shell = shell;
-            }
+            // `shell` and `server_listen` are for this machine's server, which
+            // reads them for itself, as it does `default_cwd`.
             this.py.terminal.update(this.cx.app.as_mut(), |term, _| {
                 let Some(renderer) = term.renderer.as_mut() else {
                     return;
@@ -796,7 +792,6 @@ fn load_file(this: &mut Pyonji, window: &mut Window, cx: &mut Context<Pyonji>) -
     crate::ui::Theme::apply_component_theme(window, cx);
     this.ssh_sessions.clear();
     this.servers.clear();
-    this.server_listen = None;
     this.registered_callbacks.clear();
 
     let lua = this.lua.clone();
@@ -906,15 +901,15 @@ pub(crate) mod util {
     }
 
     /// Bad entries are reported and skipped.
-    pub fn collect_servers(lua: &Lua, servers: Vec<LuaTable>) -> Vec<RemoteServer> {
-        let server = |table: &LuaTable| -> LuaResult<RemoteServer> {
+    pub fn collect_servers(lua: &Lua, servers: Vec<LuaTable>) -> Vec<Server> {
+        let server = |table: &LuaTable| -> LuaResult<Server> {
             let field = |key: &str| {
                 table
                     .get(key)
                     .and_then(|value| from_value::<String>(value, lua))
                     .map_err(|error| LuaError::runtime(format!("`{key}`: {error}")))
             };
-            Ok(RemoteServer {
+            Ok(Server {
                 name: field("name")?,
                 address: field("address")?,
             })

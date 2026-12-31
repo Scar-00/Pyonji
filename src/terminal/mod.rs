@@ -2,13 +2,14 @@ pub mod manager;
 mod selection;
 use crate::profiling::Stamp;
 use crate::client::SessionInput;
-use pyonji_protocol::{ClientMessage, MouseMode, PaneLayout, Screen, SessionRef, TabLayout};
+use pyonji_protocol::{ClientMessage, MouseMode, Screen};
 use gpui::{KeyDownEvent, Modifiers, MouseButton};
+use serde::{Deserialize, Serialize};
 pub use manager::*;
 pub use selection::Selection;
 use std::cell::Cell;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitDirection {
     Horizontal,
     Vertical,
@@ -52,6 +53,7 @@ pub struct Divider {
     pub rows: u16,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pane {
     Leaf {
         session: SessionId,
@@ -299,44 +301,6 @@ impl Pane {
         }
     }
 
-    fn to_layout(&self, name: &impl Fn(SessionId) -> SessionRef) -> PaneLayout {
-        match self {
-            Self::Leaf { session } => PaneLayout::Leaf(name(*session)),
-            Self::Split {
-                direction,
-                ratio_per_mille,
-                first,
-                second,
-            } => PaneLayout::Split {
-                horizontal: *direction == SplitDirection::Horizontal,
-                ratio_per_mille: *ratio_per_mille,
-                first: Box::new(first.to_layout(name)),
-                second: Box::new(second.to_layout(name)),
-            },
-        }
-    }
-
-    fn from_layout(layout: &PaneLayout, find: &mut impl FnMut(&SessionRef) -> SessionId) -> Self {
-        match layout {
-            PaneLayout::Leaf(session) => Self::new(find(session)),
-            PaneLayout::Split {
-                horizontal,
-                ratio_per_mille,
-                first,
-                second,
-            } => Self::Split {
-                direction: if *horizontal {
-                    SplitDirection::Horizontal
-                } else {
-                    SplitDirection::Vertical
-                },
-                ratio_per_mille: *ratio_per_mille,
-                first: Box::new(Self::from_layout(first, find)),
-                second: Box::new(Self::from_layout(second, find)),
-            },
-        }
-    }
-
     fn collect_sessions(&self, sessions: &mut Vec<SessionId>) {
         match self {
             Self::Leaf { session, .. } => sessions.push(*session),
@@ -348,6 +312,7 @@ impl Pane {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tab {
     root: Option<Pane>,
     active_session: Option<SessionId>,
@@ -400,27 +365,11 @@ impl Tab {
         }
     }
 
-    /// With `name` telling what a session is called outside this app.
-    pub fn to_layout(&self, name: &impl Fn(SessionId) -> SessionRef) -> Option<TabLayout> {
-        Some(TabLayout {
-            root: self.root.as_ref()?.to_layout(name),
-            active: name(self.active_session?),
-            focused: self.focused,
-        })
-    }
-
-    pub fn from_layout(
-        layout: &TabLayout,
-        find: &mut impl FnMut(&SessionRef) -> SessionId,
-    ) -> Self {
-        let mut tab = Self {
-            root: Some(Pane::from_layout(&layout.root, find)),
-            active_session: Some(find(layout.root.first_session())),
-            focused: false,
-        };
-        tab.set_active_session(find(&layout.active));
-        tab.set_focused(layout.focused);
-        tab
+    /// Whether it is as this code leaves it, rather than read from a file
+    /// someone changed.
+    pub fn is_sound(&self) -> bool {
+        self.active_session
+            .is_some_and(|active| self.sessions().contains(&active))
     }
 
     pub fn active_session(&self) -> Option<SessionId> {
@@ -1139,7 +1088,6 @@ fn uses_text_input(event: &KeyDownEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyonji_protocol::ServerRef;
     use gpui::Modifiers;
 
     #[test]
@@ -1234,35 +1182,6 @@ mod tests {
         }
         assert!(!tab.is_focused());
         assert_eq!(tab.layout(area), [(session(4), area)]);
-    }
-
-    #[test]
-    fn a_tab_survives_the_trip_through_the_server() {
-        let mut tab = Tab::new(session(1));
-        assert!(tab.split_active(SplitDirection::Horizontal, session(2)));
-        assert!(tab.split_active(SplitDirection::Vertical, session(3)));
-        // Sessions of two machines may well have the same number.
-        let elsewhere: SessionId = "1.2".parse().unwrap();
-        assert!(tab.split_on(session(3), SplitDirection::Vertical, elsewhere));
-        assert!(tab.set_active_session(session(2)));
-        assert!(tab.toggle_focus());
-        let name = |id: SessionId| SessionRef {
-            server: (id.host != HostId::LOCAL).then(|| ServerRef {
-                name: "pi".into(),
-                address: "192.168.1.5".into(),
-                instance: 7,
-            }),
-            id: id.id,
-        };
-        let layout = tab.to_layout(&name).unwrap();
-        let restored = Tab::from_layout(&layout, &mut |session| SessionId {
-            host: HostId(session.server.is_some().into()),
-            id: session.id,
-        });
-        assert_eq!(restored.to_layout(&name), Some(layout));
-        assert_eq!(restored.sessions(), tab.sessions());
-        assert_eq!(restored.active_session(), Some(session(2)));
-        assert!(restored.is_focused());
     }
 
     #[test]

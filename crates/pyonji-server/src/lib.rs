@@ -1,19 +1,20 @@
 //! Keeps sessions running whether or not an app is showing them, and lets
 //! any number of apps connect, from this machine or another.
 
+mod listen;
 mod outbox;
 mod pty;
 mod replies;
-pub mod view;
+mod settings;
 mod state;
+pub mod view;
 
 use std::{
     fs::File,
     hash::{BuildHasher as _, RandomState},
     io::{self, Write as _},
-    net::{IpAddr, Ipv4Addr},
     num::NonZero,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
     thread,
@@ -22,44 +23,35 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use pyonji_protocol::{
-    ClientMessage, DEFAULT_PORT, StateDir,
+    StateDir,
     endpoint::Running,
-    transport::{self, Identity, Opening, Reader, Writer},
+    transport::{self, Identity},
 };
+use settings::Config;
 use state::Shared;
-use tokio::{
-    net::{TcpListener, TcpStream},
-    runtime,
-    sync::Semaphore,
-    time::{Instant, sleep, sleep_until, timeout},
-};
+use tokio::{runtime, time::sleep};
 
 /// How long a server nobody needs stays around.
 const IDLE_LIMIT: Duration = Duration::from_secs(15);
-/// How long the layout may be ahead of what is written down, so that dragging
-/// a divider doesn't write a file for every step.
-const SAVE_DELAY: Duration = Duration::from_secs(1);
-/// Connections that may be yet to say what they want at any one time.
-const MAX_OPENING: usize = 32;
-/// How long a client gets to say hello.
-const HELLO_LIMIT: Duration = Duration::from_secs(5);
 /// Enough that one busy session doesn't hold up the others.
 const MAX_WORKERS: usize = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// Where to accept clients from other machines, if at all. Only ones on
-    /// the local network or Tailscale are.
+    /// The config file, if not where an installed app keeps it.
+    pub config: Option<PathBuf>,
+    /// Where to accept clients, rather than where the config says. Only ones
+    /// on the local network or Tailscale are.
     pub listen: Option<String>,
     /// Started by an app rather than a person: exit once there are neither
-    /// sessions nor clients, and carry on if `listen` can't be had.
+    /// sessions nor clients, unless other machines may come to need it.
     pub automatic: bool,
 }
 
 /// Run until stopped. With `automatic`, returns at once if there already is
 /// a server.
 pub fn run(state_dir: &StateDir, options: &Options) -> Result<()> {
-    let Some(_lock) = state_dir.lock()? else {
+    let Some(_lock) = lock(state_dir)? else {
         if options.automatic {
             return Ok(());
         }
@@ -68,6 +60,8 @@ pub fn run(state_dir: &StateDir, options: &Options) -> Result<()> {
             state_dir.path().display()
         );
     };
+    // Of one that crashed.
+    state_dir.clear_running();
     #[cfg(unix)]
     if options.automatic {
         // Leave the terminal the app may have been started from, or closing
@@ -87,148 +81,97 @@ pub fn run(state_dir: &StateDir, options: &Options) -> Result<()> {
     result
 }
 
+/// An app holds the lock for a moment to see whether there is a server, which
+/// is not to be taken for one.
+fn lock(state_dir: &StateDir) -> Result<Option<File>> {
+    for _ in 0..5 {
+        if let Some(lock) = state_dir.lock()? {
+            return Ok(Some(lock));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(None)
+}
+
 async fn serve(state_dir: &StateDir, options: &Options) -> Result<()> {
     let shared = Shared::default();
-    // The sessions on other machines may well have outlived the last server.
-    if let Some(layout) = state_dir.saved_layout() {
-        shared.lock().restore_layout(layout);
-    }
+    let config = Config::new(options.config.clone());
     let identity = Arc::new(Identity {
         // Differs with each hasher, which is random enough to tell servers apart.
         id: RandomState::new().hash_one(std::process::id()),
         host: state::host_name(),
     });
 
-    let remote = match &options.listen {
-        None => None,
-        Some(address) => {
-            let address = with_default_port(address);
-            let bound = TcpListener::bind(&address).await;
-            match bound.with_context(|| format!("can't listen on {address}")) {
-                Ok(remote) => Some(remote),
-                Err(error) if options.automatic => {
-                    eprintln!("{error:#}");
-                    let notice = format!("Other machines can't connect: {error:#}");
-                    shared.lock().notice = Some(notice);
-                    None
-                }
-                Err(error) => return Err(error),
-            }
+    let configured = config.settings().await.listen;
+    // A person who starts one means it for other machines.
+    let everywhere = (!options.automatic).then(|| "0.0.0.0".to_owned());
+    let address = options.listen.clone().or(configured).or(everywhere);
+    let listener = match listen::bind(address.as_deref()).await {
+        Err(error) if options.automatic => {
+            eprintln!("{error:#}");
+            shared.lock().notice = Some(format!("Other machines can't connect: {error:#}"));
+            listen::bind(None).await?
         }
+        listener => listener?,
     };
-    let stays = !options.automatic || remote.is_some();
-    if let Some(remote) = remote {
-        eprintln!("listening on {}", remote.local_addr()?);
-        tokio::spawn(accept(remote, shared.clone(), identity.clone(), false));
-    }
-
-    let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    eprintln!("listening on {address}");
+    let own = listen::own_address(address);
     state_dir.set_running(Running {
-        port: local.local_addr()?.port(),
+        ip: own.ip(),
+        port: own.port(),
         pid: std::process::id(),
     })?;
-    tokio::spawn(accept(local, shared.clone(), identity, true));
+    tokio::spawn(listen::accept(listener, shared.clone(), identity, config));
     if options.automatic {
         // For the app that started this, which may be gone already.
         _ = writeln!(io::stdout(), "ready");
     }
 
-    look_after(state_dir, &shared, stays).await;
-    save_layout(state_dir, &shared);
+    let stays = !options.automatic || !address.ip().is_loopback();
+    until_done(&shared, stays).await;
     state_dir.clear_running();
     shared.close_everything();
     Ok(())
 }
 
 /// Until the server is stopped or, unless it `stays`, no longer needed.
-async fn look_after(state_dir: &StateDir, shared: &Shared, stays: bool) {
-    let mut save_at = None;
-    let mut leave_at = None;
+async fn until_done(shared: &Shared, stays: bool) {
     loop {
-        {
+        let idle = {
             let state = shared.lock();
             if state.stopping {
                 return;
             }
-            if state.is_unsaved() {
-                save_at.get_or_insert_with(|| Instant::now() + SAVE_DELAY);
-            }
-            if stays || state.in_use() {
-                leave_at = None;
-            } else {
-                leave_at.get_or_insert_with(|| Instant::now() + IDLE_LIMIT);
-            }
-        }
+            !stays && !state.in_use()
+        };
         tokio::select! {
             () = shared.changed() => {}
-            () = until(save_at) => {
-                save_layout(state_dir, shared);
-                save_at = None;
-            }
-            () = until(leave_at) => return,
+            () = sleep(IDLE_LIMIT), if idle => return,
         }
     }
-}
-
-/// Never, if there is no such time.
-async fn until(time: Option<Instant>) {
-    match time {
-        Some(time) => sleep_until(time).await,
-        None => std::future::pending().await,
-    }
-}
-
-fn save_layout(state_dir: &StateDir, shared: &Shared) {
-    let layout = shared.lock().unsaved_layout();
-    if let Some(layout) = layout
-        && let Err(error) = state_dir.save_layout(&layout)
-    {
-        eprintln!("{error:#}");
-    }
-}
-
-pub fn with_default_port(address: &str) -> String {
-    let has_port = address
-        .rsplit_once(':')
-        .is_some_and(|(host, port)| {
-            port.parse::<u16>().is_ok() && (!host.contains(':') || host.ends_with(']'))
-        });
-    if has_port {
-        address.into()
-    } else if address.contains(':') && !address.starts_with('[') {
-        format!("[{address}]:{DEFAULT_PORT}")
-    } else {
-        format!("{address}:{DEFAULT_PORT}")
-    }
-}
-
-/// Connect to this machine's running server, if there is one.
-pub async fn connect_local(state_dir: &StateDir) -> io::Result<TcpStream> {
-    let running = state_dir
-        .running()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no server is running"))?;
-    let connecting = TcpStream::connect((Ipv4Addr::LOCALHOST, running.port));
-    timeout(Duration::from_secs(2), connecting).await?
 }
 
 /// How to start `exe`, which must run a server when told `--server`, in the
 /// background. It outlives the process that starts it, and writes a line once
 /// it can be connected to, or none if another server is there already.
-pub fn command(exe: PathBuf, state: &StateDir, listen: Option<&str>) -> Result<Command> {
+pub fn command(exe: &Path, state: &StateDir, config: &Path) -> Result<Command> {
     let mut command = Command::new(exe);
-    command.arg("--server");
-    if let Some(listen) = listen {
-        command.args(["--listen", listen]);
-    }
+    command
+        .arg("--server")
+        .arg("--config")
+        .arg(std::path::absolute(config)?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(File::create(state.log_path())?);
     // Not to keep the directory the app happened to start in busy.
     if let Some(home) = dirs::home_dir() {
         command.current_dir(home);
     }
-    command
-        .env("PYONJI_STATE_DIR", std::path::absolute(state.path())?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(File::create(state.log_path())?);
+    if std::env::var_os(StateDir::VARIABLE).is_some() {
+        // It may be relative to that directory.
+        command.env(StateDir::VARIABLE, std::path::absolute(state.path())?);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
@@ -241,135 +184,15 @@ pub fn command(exe: PathBuf, state: &StateDir, listen: Option<&str>) -> Result<C
 
 /// Stop this machine's server, whatever version it is. Closes its sessions.
 pub fn stop(state_dir: &StateDir) -> Result<()> {
+    let running = state_dir.running().context("no server is running")?;
+    let address = running.address().to_string();
     let runtime = runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async { transport::stop(connect_local(state_dir).await?).await })?;
+    runtime.block_on(transport::reach(
+        &address,
+        Duration::from_secs(2),
+        transport::stop,
+    ))?;
     Ok(())
-}
-
-/// Whether `address` is on this machine, its local network or Tailscale. All
-/// that keeps a server from strangers, should its port be open to the internet.
-fn is_near(address: IpAddr) -> bool {
-    match address.to_canonical() {
-        IpAddr::V4(ip) => {
-            // Tailscale hands out 100.64.0.0/10.
-            let tailscale = matches!(ip.octets(), [100, 64..=127, ..]);
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || tailscale
-        }
-        // Tailscale's are unique local addresses.
-        IpAddr::V6(ip) => {
-            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
-        }
-    }
-}
-
-async fn accept(listener: TcpListener, shared: Shared, identity: Arc<Identity>, local: bool) {
-    let opening = Arc::new(Semaphore::new(MAX_OPENING));
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                eprintln!("failed to accept a connection: {error}");
-                // Likely out of descriptors, and that not over at once.
-                sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-        };
-        if !is_near(peer.ip()) {
-            eprintln!("turned away {peer}: not on the local network or Tailscale");
-            continue;
-        }
-        // Strangers can't have more than a few connections open.
-        let Ok(permit) = opening.clone().try_acquire_owned() else {
-            continue;
-        };
-        let (shared, identity) = (shared.clone(), identity.clone());
-        tokio::spawn(async move {
-            let opened =
-                transport::accept(stream, &identity, || shared.sessions(), local).await;
-            drop(permit);
-            match opened {
-                Ok(Opening::Connect(reader, writer)) => {
-                    if let Err(error) = attend(&shared, identity.id, reader, writer).await {
-                        eprintln!("lost client {peer}: {error}");
-                    }
-                }
-                Ok(Opening::Probe) => {}
-                Ok(Opening::Stop) => shared.stop(),
-                Err(error) => eprintln!("turned away {peer}: {error}"),
-            }
-        });
-    }
-}
-
-/// Serve one client until it leaves.
-async fn attend(
-    shared: &Shared,
-    instance: u64,
-    mut reader: Reader,
-    mut writer: Writer,
-) -> io::Result<()> {
-    let ClientMessage::Hello { colors } = timeout(HELLO_LIMIT, reader.read()).await?? else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the client did not say hello",
-        ));
-    };
-    let (client, outbox) = shared.join(instance, colors);
-    let receive = async {
-        loop {
-            match reader.read().await {
-                Ok(message) => shared.handle(client, message),
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                Err(error) => return Err(error),
-            }
-        }
-    };
-    // The connection is over as soon as either way of it is.
-    let result = tokio::select! {
-        result = receive => result,
-        result = shared.send_to(client, &outbox, &mut writer) => result,
-    };
-    shared.leave(client);
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{is_near, with_default_port};
-
-    #[test]
-    fn addresses_get_a_port_only_when_they_lack_one() {
-        for (given, expected) in [
-            ("pi", "pi:7717"),
-            ("pi:80", "pi:80"),
-            ("0.0.0.0", "0.0.0.0:7717"),
-            ("fe80::1", "[fe80::1]:7717"),
-            ("[::]", "[::]:7717"),
-            ("[::1]:80", "[::1]:80"),
-        ] {
-            assert_eq!(with_default_port(given), expected);
-        }
-    }
-
-    #[test]
-    fn only_near_addresses_are_served() {
-        for near in [
-            "127.0.0.1",
-            "192.168.178.22",
-            "10.1.2.3",
-            "172.16.0.1",
-            "100.82.24.95",
-            "::1",
-            "fe80::1",
-            "fd7a:115c:a1e0::1",
-            "::ffff:192.168.1.2",
-        ] {
-            assert!(is_near(near.parse().unwrap()), "{near}");
-        }
-        for far in ["8.8.8.8", "100.128.0.1", "172.32.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
-            assert!(!is_near(far.parse().unwrap()), "{far}");
-        }
-    }
 }

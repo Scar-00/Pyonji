@@ -1,39 +1,38 @@
 //! Keeping the window in step with the servers it is connected to.
 //!
 //! A tab can hold sessions of several machines, so there is a connection for
-//! each machine. The layout, which says what is in which tab wherever it
-//! runs, is kept by the server of this machine.
+//! each machine. This one is no different, except that its server is started
+//! if there is none, and that it is where sessions go unless told otherwise.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use gpui_tokio::Tokio;
-use pyonji_protocol::{ClientMessage, Layout, ServerMessage, ServerRef, SessionRef};
+use pyonji_protocol::{ClientMessage, ServerMessage};
 
 use crate::{
-    client::{Connection, RemoteServer, Target, Update},
+    client::{Connection, Server, Update},
+    layout::{self, KnownServer, Layout},
     terminal::HostId,
     *,
 };
+
+/// How long the layout may be ahead of what is written down, so that dragging
+/// a divider doesn't write a file for every step.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 pub struct Workspace {
     /// Every machine there has been any reason to connect to, by [`HostId`].
     /// They stay, so that an id never comes to mean another machine.
     hosts: Vec<Host>,
-    links: u64,
-    /// The last revision of the layout the local server sent, and the layout
-    /// both sides are known to agree on. Whatever differs from it is news.
-    revision: u64,
-    layout: Layout,
+    /// The layout as it was last written down, once it has been read.
+    saved: Option<Layout>,
+    /// Going to write down the current one.
+    saving: Option<Task<()>>,
 }
 
-#[derive(Default)]
 struct Host {
-    /// `None` for this machine.
-    server: Option<RemoteServer>,
-    connection: Option<Connection>,
-    /// Tells updates of this connection from ones of those before it.
-    link: u64,
-    state: HostState,
+    server: Server,
+    link: Option<Link>,
     /// What sessions are known there were numbered by.
     instance: Option<u64>,
     /// What to open once there is a connection.
@@ -43,10 +42,15 @@ struct Host {
     watched: Option<Vec<u64>>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum HostState {
-    #[default]
-    Idle,
+/// A connection, or the attempts to make one. Ends when dropped.
+struct Link {
+    connection: Connection,
+    state: LinkState,
+    _updates: Task<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkState {
     Connecting,
     Up,
     /// Lost or out of reach, and tried again and again.
@@ -77,7 +81,7 @@ struct Opening {
 /// A machine to pick from, as far as the window knows it.
 pub struct Remote<'a> {
     pub host: HostId,
-    pub server: &'a RemoteServer,
+    pub server: &'a Server,
     pub instance: Option<u64>,
     pub connected: bool,
     /// Lost, rather than not connected to at all.
@@ -87,17 +91,33 @@ pub struct Remote<'a> {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
-            hosts: vec![Host::default()],
-            links: 0,
-            revision: 0,
-            layout: Layout::default(),
+            hosts: vec![Host::new(Server::at(Server::LOCAL))],
+            saved: None,
+            saving: None,
         }
     }
 }
 
 impl Host {
-    fn name(&self) -> &str {
-        self.server.as_ref().map_or("local", |server| &server.name)
+    fn new(server: Server) -> Self {
+        Self {
+            server,
+            link: None,
+            instance: None,
+            pending: vec![],
+            colors: None,
+            watched: None,
+        }
+    }
+
+    fn state(&self) -> Option<LinkState> {
+        self.link.as_ref().map(|link| link.state)
+    }
+
+    fn set_state(&mut self, state: LinkState) {
+        if let Some(link) = &mut self.link {
+            link.state = state;
+        }
     }
 }
 
@@ -116,20 +136,20 @@ impl Workspace {
 
     /// The name of a machine, unless it is this one.
     pub fn remote_name(&self, host: HostId) -> Option<&str> {
-        let host = self.hosts.get(host.0 as usize)?;
-        Some(&host.server.as_ref()?.name)
+        let server = &self.hosts.get(host.0 as usize)?.server;
+        (!server.is_local()).then_some(&server.name)
     }
 
     /// The other machines the window has to do with.
     pub fn remotes(&self) -> impl Iterator<Item = Remote<'_>> {
         self.hosts.iter().zip(0..).filter_map(|(host, index)| {
-            host.connection.as_ref()?;
+            let state = host.state().filter(|_| !host.server.is_local())?;
             Some(Remote {
                 host: HostId(index),
-                server: host.server.as_ref()?,
+                server: &host.server,
                 instance: host.instance,
-                connected: host.state == HostState::Up,
-                lost: host.state == HostState::Lost,
+                connected: state == LinkState::Up,
+                lost: state == LinkState::Lost,
             })
         })
     }
@@ -137,56 +157,71 @@ impl Workspace {
     /// Which machine the session in front is on or what is being connected
     /// to, and whether that is in trouble.
     pub fn status(&self, active: Option<HostId>) -> (String, bool) {
-        let waiting = |host: &&Host| host.state != HostState::Up && !host.pending.is_empty();
+        let waiting =
+            |host: &&Host| host.state() != Some(LinkState::Up) && !host.pending.is_empty();
         if let Some(host) = self.hosts.iter().find(waiting) {
-            return (format!("connecting to {}…", host.name()), false);
+            return (format!("connecting to {}…", host.server.name), false);
         }
         let host = self.host(active.unwrap_or(HostId::LOCAL));
-        match host.state {
-            HostState::Lost => (format!("reconnecting to {}…", host.name()), true),
-            _ => (host.name().into(), false),
+        let name = &host.server.name;
+        match host.state() {
+            Some(LinkState::Lost) => (format!("reconnecting to {name}…"), true),
+            _ => (name.clone(), false),
         }
     }
 
     /// The machine a server is on. The same server may be known by another
     /// address, which its instance gives away.
-    fn find(&self, server: &RemoteServer, instance: Option<u64>) -> Option<HostId> {
+    fn find(&self, server: &Server, instance: Option<u64>) -> Option<HostId> {
         let address = server.full_address();
         self.host_ids().find(|id| {
             let host = self.host(*id);
-            host.server.as_ref().is_some_and(|known| {
-                known.full_address() == address || instance.is_some() && host.instance == instance
-            })
+            host.server.full_address() == address
+                || instance.is_some() && host.instance == instance
         })
     }
 
-    fn add(&mut self, server: RemoteServer) -> HostId {
-        self.hosts.push(Host {
-            server: Some(server),
-            ..Host::default()
-        });
+    fn add(&mut self, server: Server) -> HostId {
+        self.hosts.push(Host::new(server));
         HostId(self.hosts.len() as u32 - 1)
-    }
-
-    /// What the layout calls a session.
-    fn session_ref(&self, session: SessionId) -> SessionRef {
-        let host = self.host(session.host);
-        SessionRef {
-            server: host.server.as_ref().map(|server| ServerRef {
-                name: server.name.clone(),
-                address: server.address.clone(),
-                instance: host.instance.unwrap_or_default(),
-            }),
-            id: session.id,
-        }
     }
 }
 
 impl Pyonji {
-    /// Connect to the server that keeps this machine's sessions and the
-    /// layout.
-    pub fn connect_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.connect(HostId::LOCAL, false, window, cx);
+    /// Bring back the tabs as they were, and connect to the machines they need
+    /// as well as this one.
+    pub fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(layout) = Layout::load() {
+            self.workspace.hosts = layout
+                .servers
+                .into_iter()
+                .map(|known| Host {
+                    instance: known.instance,
+                    ..Host::new(known.server)
+                })
+                .collect();
+            self.tabs = layout.tabs;
+            self.current_tab = layout
+                .current_tab
+                .filter(|tab| self.tabs.get(*tab).is_some_and(Option::is_some))
+                .or_else(|| self.tabs.iter().position(Option::is_some))
+                .or(Some(0));
+        }
+        self.workspace.saved = Some(self.layout());
+        self.connect(HostId::LOCAL, window, cx);
+        for id in self.placed_sessions() {
+            if self.workspace.host(id.host).link.is_none() {
+                self.connect(id.host, window, cx);
+            }
+            // Holds its place until its server tells about it.
+            let host = self.workspace.host(id.host);
+            if let Some(link) = &host.link {
+                let (name, outgoing) = (&host.server.name, link.connection.outgoing.clone());
+                let note = format!("Connecting to {name}…");
+                self.session_manager.expect(id, outgoing, name, &note);
+            }
+        }
+        self.note_pane_sizes(cx);
     }
 
     /// Open something on the server called `name` in the config, or else the
@@ -198,46 +233,41 @@ impl Pyonji {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let server = name
-            .filter(|name| *name != "local")
-            .map(|name| {
-                let configured = self.servers.iter().find(|server| server.name == name);
-                match configured {
-                    Some(server) => Ok(server.clone()),
-                    None if name.is_empty() || name.contains(char::is_whitespace) => Err(anyhow!(
-                        "`{name}` is neither in the config's `servers` nor an address"
-                    )),
-                    None => Ok(RemoteServer::at(name)),
-                }
-            })
-            .transpose()?;
+        let name = name.unwrap_or(Server::LOCAL);
+        let configured = self.servers.iter().find(|server| server.name == name);
+        let server = match configured {
+            Some(server) if name != Server::LOCAL => server.clone(),
+            _ if name.is_empty() || name.contains(char::is_whitespace) => {
+                return Err(anyhow!(
+                    "`{name}` is neither in the config's `servers` nor an address"
+                ));
+            }
+            _ => Server::at(name),
+        };
         self.open_on(server, None, What::NewSession, place, window, cx);
         Ok(())
     }
 
-    /// Open something on `server`, or on this machine when there is none,
-    /// connecting to it first if need be.
+    /// Open something on `server`, connecting to it first if need be.
     pub fn open_on(
         &mut self,
-        server: Option<RemoteServer>,
+        server: Server,
         instance: Option<u64>,
         what: What,
         place: Place,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let host = match server {
-            None => HostId::LOCAL,
-            Some(server) => match self.workspace.find(&server, instance) {
-                Some(host) => {
-                    if !self.session_manager.is_connected(host) {
-                        // The address it was just found at is the better one.
-                        self.workspace.host_mut(host).server = Some(server);
-                    }
-                    host
+        let host = match self.workspace.find(&server, instance) {
+            Some(host) => {
+                let known = self.workspace.host_mut(host);
+                if known.state() != Some(LinkState::Up) && !known.server.is_local() {
+                    // The address it was just found at is the better one.
+                    known.server = server;
                 }
-                None => self.workspace.add(server),
-            },
+                host
+            }
+            None => self.workspace.add(server),
         };
         let opening = Opening { what, place };
         if self.session_manager.is_connected(host) {
@@ -245,7 +275,7 @@ impl Pyonji {
         } else {
             self.workspace.host_mut(host).pending.push(opening);
             // Anew even if it is being tried, which may be about to wait.
-            self.connect(host, self.is_shown(host), window, cx);
+            self.connect(host, window, cx);
         }
         cx.notify();
     }
@@ -300,102 +330,87 @@ impl Pyonji {
     }
 
     fn placed_sessions(&self) -> Vec<SessionId> {
-        self.tabs
-            .iter()
-            .flatten()
-            .flat_map(TerminalTab::sessions)
-            .collect()
+        layout::sessions(&self.tabs)
     }
 
-    /// Make a new connection, dropping any there was. A `patient` one is
-    /// tried until it succeeds.
-    fn connect(
-        &mut self,
-        id: HostId,
-        patient: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.workspace.links += 1;
-        let link = self.workspace.links;
-        let target = match &self.workspace.host(id).server {
-            None => Target::Local {
-                listen: self.server_listen.clone(),
-            },
-            Some(server) => Target::Remote(server.clone()),
-        };
-        let (connection, updates) = Connection::open(
-            target,
-            self.terminal_colors,
-            patient,
-            &Tokio::handle(cx),
-        );
+    /// Make a new connection, dropping any there was.
+    fn connect(&mut self, id: HostId, window: &mut Window, cx: &mut Context<Self>) {
         let host = self.workspace.host_mut(id);
-        host.connection = Some(connection);
-        host.link = link;
-        host.state = HostState::Connecting;
-        // Ends with the connection, which ends when it is dropped.
-        cx.spawn_in(window, async move |this, cx| {
+        let (connection, updates) = Connection::open(host.server.clone(), &Tokio::handle(cx));
+        let updates = cx.spawn_in(window, async move |this, cx| {
             while let Ok(update) = updates.recv().await {
                 profile_value!("event.backlog", updates.len());
-                let handled = this.update_in(cx, |this, window, cx| {
-                    if this.workspace.host(id).link == link {
-                        this.on_update(id, update, window, cx);
-                        this.sync_workspace();
-                        cx.notify();
-                    }
+                let goes_on = this.update_in(cx, |this, window, cx| {
+                    let goes_on = this.on_update(id, update, window, cx);
+                    this.sync_workspace(cx);
+                    cx.notify();
+                    goes_on
                 });
-                if handled.is_err() {
+                if !goes_on.unwrap_or(false) {
                     return;
                 }
             }
-        })
-        .detach();
+        });
+        host.link = Some(Link {
+            connection,
+            state: LinkState::Connecting,
+            _updates: updates,
+        });
     }
 
+    /// Tells whether the connection is still wanted.
     fn on_update(
         &mut self,
         host: HostId,
         update: Update,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match update {
             Update::Message(message, stamp) => {
                 stamp.record_since("event.data.queue_latency");
                 self.on_message(host, message, window, cx);
+                true
             }
-            Update::Lost(reason) => {
-                self.workspace.host_mut(host).state = HostState::Lost;
-                self.session_manager.disconnected(host);
-                let name = self.workspace.host(host).name();
+            Update::Down(reason) => self.on_down(host, reason, window, cx),
+        }
+    }
+
+    fn on_down(
+        &mut self,
+        id: HostId,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let shown = self.is_shown(id);
+        let host = self.workspace.host_mut(id);
+        let name = &host.server.name;
+        match host.state() {
+            Some(LinkState::Up) => {
                 let warning = format!("Lost the {name} server: {reason}. Reconnecting.");
+                self.session_manager.disconnected(id);
                 window.dispatch_action(Box::new(PushWarning::new(warning)), cx);
             }
-            Update::Waiting(reason) => {
-                let state = self.workspace.host_mut(host);
-                state.state = HostState::Lost;
-                let asked_for = !std::mem::take(&mut state.pending).is_empty();
-                let name = self.workspace.host(host).name();
-                let note = format!("Can't reach {name}, trying again. {reason}");
-                self.session_manager.note(host, &note);
-                if asked_for {
+            // Nothing here waits for it, so whoever wanted it may think again.
+            Some(LinkState::Connecting) if !shown => {
+                host.link = None;
+                host.pending.clear();
+                let error = PushError::new(reason).autohide(false);
+                window.dispatch_action(Box::new(error), cx);
+                self.open_something(window, cx);
+                return false;
+            }
+            _ => {
+                let note = format!("Trying again: {reason}");
+                self.session_manager.note(id, &note);
+                if !std::mem::take(&mut host.pending).is_empty() {
                     window.dispatch_action(Box::new(PushError::new(reason)), cx);
                 }
             }
-            Update::Failed(error) => {
-                let state = self.workspace.host_mut(host);
-                state.connection = None;
-                state.state = HostState::Idle;
-                state.pending.clear();
-                if self.is_shown(host) {
-                    self.connect(host, true, window, cx);
-                }
-                let error = PushError::new(format!("{error:#}")).autohide(false);
-                window.dispatch_action(Box::new(error), cx);
-                self.open_something(window, cx);
-            }
         }
+        self.workspace.host_mut(id).set_state(LinkState::Lost);
+        true
     }
 
     fn on_message(
@@ -434,70 +449,49 @@ impl Pyonji {
                 }
             }
             ServerMessage::Created(info) => {
-                let id = session(info.id);
+                self.detached_sessions.push(session(info.id));
                 self.session_manager.add(host, info);
-                // The layout that places it may come sooner or later.
-                if self.placed_sessions().contains(&id) {
-                    self.note_pane_sizes(cx);
-                } else {
-                    self.detached_sessions.push(id);
-                }
             }
             ServerMessage::Closed { id, error } => self.on_closed(session(id), error, window, cx),
-            ServerMessage::Layout { revision, layout } if host == HostId::LOCAL => {
-                self.workspace.revision = revision;
-                self.apply_layout(&layout, true, window, cx);
-            }
-            // Another machine's layout is its own business.
-            ServerMessage::Layout { .. } => {}
             ServerMessage::Ids(ids) => self.session_manager.add_ids(host, ids),
             ServerMessage::Welcome {
                 instance,
                 sessions,
-                revision,
-                layout,
                 ids,
                 notice,
             } => {
-                let state = self.workspace.host_mut(host);
-                let Some(connection) = &state.connection else {
+                let colors = self.terminal_colors;
+                let known = self.workspace.host_mut(host);
+                let Some(link) = &mut known.link else {
                     return;
                 };
-                let outgoing = connection.outgoing.clone();
-                let before = state.instance.replace(instance);
-                state.state = HostState::Up;
-                state.colors = None;
-                state.watched = None;
+                link.state = LinkState::Up;
+                let outgoing = link.connection.outgoing.clone();
+                // Before anything is started that may ask for them.
+                _ = outgoing.send(ClientMessage::Colors(colors));
+                known.colors = Some(colors);
+                known.watched = None;
+                let before = known.instance.replace(instance);
+                // It numbers its sessions anew, so none is one shown here.
                 let restarted = before.is_some_and(|before| before != instance);
-                let lost_panes = restarted && self.is_shown(host);
-                if restarted {
-                    // It numbers its sessions anew, so none is one shown here.
-                    self.drop_panes(host, |_| false, cx);
-                }
+                let there: HashSet<_> = sessions.iter().map(|info| session(info.id)).collect();
                 self.session_manager.connected(host, outgoing, sessions, ids);
                 if self.selection_drag.is_some_and(|session| session.host == host) {
                     self.selection_drag = None;
                 }
-                if host == HostId::LOCAL {
-                    self.workspace.revision = revision;
-                    self.apply_layout(&layout, before.is_some(), window, cx);
-                    if before.is_none() {
-                        self.follow_command_line(window, cx);
-                    }
-                    if let Some(notice) = notice {
-                        window.dispatch_action(Box::new(PushWarning::new(notice)), cx);
-                    }
-                } else {
-                    let there: HashSet<_> =
-                        self.session_manager.session_ids().into_iter().collect();
-                    self.drop_panes(host, |id| there.contains(&id), cx);
-                }
-                self.find_detached();
-                if lost_panes {
-                    let name = self.workspace.host(host).name();
+                if restarted && self.is_shown(host) {
+                    let name = &self.workspace.host(host).server.name;
                     let warning =
                         format!("The {name} server was restarted; its sessions are gone.");
                     window.dispatch_action(Box::new(PushWarning::new(warning)), cx);
+                }
+                self.drop_panes(host, |id| !restarted && there.contains(&id), cx);
+                self.find_detached();
+                if host == HostId::LOCAL {
+                    self.follow_command_line(window, cx);
+                    if let Some(notice) = notice {
+                        window.dispatch_action(Box::new(PushWarning::new(notice)), cx);
+                    }
                 }
                 for opening in std::mem::take(&mut self.workspace.host_mut(host).pending) {
                     self.open(host, opening, window, cx);
@@ -530,12 +524,16 @@ impl Pyonji {
         }
     }
 
-    /// Open what the command line asks for, once there is a layout to put it
-    /// in.
+    /// Open what the command line asks for, the first time there is something
+    /// to open it on.
     fn follow_command_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.cli.path.take() {
             let slot = self.tabs.iter().position(Option::is_none);
-            match self.create_session(Some(&path), slot, None, cx) {
+            let opened = path
+                .absolutize()
+                .map_err(Into::into)
+                .and_then(|path| self.create_session(Some(&path), slot, None, cx));
+            match opened {
                 Ok(_) => self.current_tab = slot.or(self.current_tab),
                 Err(error) => window.dispatch_action(Box::new(PushError::new(error)), cx),
             }
@@ -595,113 +593,31 @@ impl Pyonji {
     }
 
     fn layout(&self) -> Layout {
-        let name = |session| self.workspace.session_ref(session);
+        // Without the machines added since that no tab has a session of.
+        let sessions = self.placed_sessions();
+        let used = sessions.iter().map(|id| id.host.0 as usize).max().unwrap_or(0);
         Layout {
-            current_tab: self.current_tab,
-            tabs: self
-                .tabs
+            servers: self.workspace.hosts[..=used]
                 .iter()
-                .map(|tab| tab.as_ref().and_then(|tab| tab.to_layout(&name)))
+                .map(|host| KnownServer {
+                    server: host.server.clone(),
+                    instance: host.instance,
+                })
                 .collect(),
+            current_tab: self.current_tab,
+            tabs: self.tabs.clone(),
         }
     }
 
-    /// The session a layout means, unless it is known to be gone. Machines
-    /// not heard of before are added.
-    fn resolve(&mut self, session: &SessionRef) -> Option<SessionId> {
-        let Some(server) = &session.server else {
-            let id = SessionId {
-                host: HostId::LOCAL,
-                id: session.id,
-            };
-            return self.session_manager.session(id).map(|_| id);
-        };
-        let remote = RemoteServer {
-            name: server.name.clone(),
-            address: server.address.clone(),
-        };
-        let host = match self.workspace.find(&remote, Some(server.instance)) {
-            Some(host) => host,
-            None => self.workspace.add(remote),
-        };
-        let connected = self.session_manager.is_connected(host);
-        let known = self.workspace.host_mut(host);
-        if connected && known.instance != Some(server.instance) {
-            return None;
-        }
-        known.instance = Some(server.instance);
-        Some(SessionId {
-            host,
-            id: session.id,
-        })
-    }
-
-    /// Arrange the sessions as the layout says, connecting to the machines it
-    /// needs. With `keep_view` whatever is in front here stays there, so that
-    /// someone changing tabs or panes in another window doesn't change them in
-    /// this one.
-    fn apply_layout(
-        &mut self,
-        layout: &Layout,
-        keep_view: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut layout = layout.clone();
-        let mut ids = HashMap::new();
-        for tab in layout.tabs.iter().flatten() {
-            for session in tab.root.sessions() {
-                if let Some(id) = self.resolve(session) {
-                    ids.insert(session.clone(), id);
-                }
-            }
-        }
-        layout.retain(|session| ids.contains_key(session));
-        for (index, slot) in self.tabs.iter_mut().enumerate() {
-            let before = slot.take();
-            let Some(tab) = layout.tabs.get(index).and_then(Option::as_ref) else {
-                continue;
-            };
-            let mut tab = TerminalTab::from_layout(tab, &mut |session| ids[session]);
-            if keep_view
-                && let Some(before) = before
-                && before
-                    .active_session()
-                    .is_some_and(|active| tab.set_active_session(active))
-            {
-                tab.set_focused(before.is_focused());
-            }
-            *slot = Some(tab);
-        }
-        let shown = |index: &usize| self.tabs.get(*index).is_some_and(Option::is_some);
-        self.current_tab = self
-            .current_tab
-            .filter(|index| keep_view && shown(index))
-            .or(layout.current_tab.filter(shown))
-            .or_else(|| self.tabs.iter().position(Option::is_some))
-            .or(Some(0));
-        for id in self.placed_sessions() {
-            if self.session_manager.session(id).is_none() {
-                self.expect(id, window, cx);
-            }
-        }
-        self.find_detached();
-        self.workspace.layout = self.layout();
-        self.wheel_remainder = 0.0;
-        self.note_pane_sizes(cx);
-    }
-
-    /// Hold the place of a session on another machine until that tells about
-    /// it.
-    fn expect(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.host(id.host).connection.is_none() {
-            self.connect(id.host, true, window, cx);
-        }
-        let host = self.workspace.host(id.host);
-        if let Some(connection) = &host.connection {
-            let (name, outgoing) = (host.name(), connection.outgoing.clone());
-            let note = format!("Connecting to {name}…");
-            self.session_manager.expect(id, outgoing, name, &note);
+    /// Write down the layout if it has changed. Until it has been read there
+    /// is only one to lose.
+    pub fn save_layout(&mut self) {
+        self.workspace.saving = None;
+        let layout = self.layout();
+        if self.workspace.saved.as_ref().is_some_and(|saved| *saved != layout) {
+            layout.save().log();
+            // Not over and over if it can't be.
+            self.workspace.saved = Some(layout);
         }
     }
 
@@ -722,8 +638,9 @@ impl Pyonji {
         }
     }
 
-    /// Tell the servers what has changed here since they last knew.
-    pub fn sync_workspace(&mut self) {
+    /// Tell the servers what has changed here since they last knew, and see to
+    /// it that the layout is saved.
+    pub fn sync_workspace(&mut self, cx: &Context<Self>) {
         let placed = self.placed_sessions();
         for id in self.workspace.host_ids() {
             if !self.session_manager.is_connected(id) {
@@ -749,19 +666,12 @@ impl Pyonji {
                 host.watched = Some(shown);
             }
         }
-        if !self.session_manager.is_connected(HostId::LOCAL) {
-            return;
-        }
-        let layout = self.layout();
-        if self.workspace.layout != layout {
-            self.workspace.layout.clone_from(&layout);
-            self.session_manager.send(
-                HostId::LOCAL,
-                ClientMessage::SetLayout {
-                    base: self.workspace.revision,
-                    layout,
-                },
-            );
+        let saved = self.workspace.saved.as_ref();
+        if self.workspace.saving.is_none() && saved.is_some_and(|saved| *saved != self.layout()) {
+            self.workspace.saving = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SAVE_DELAY).await;
+                _ = this.update(cx, |this, _| this.save_layout());
+            }));
         }
     }
 

@@ -15,15 +15,11 @@ use async_channel::{Receiver, Sender};
 use futures::{StreamExt as _, future::join_all, stream};
 use pyonji_protocol::{
     SessionInfo,
+    endpoint::with_default_port,
     transport::{self, Identity},
 };
 use serde_json::Value;
-use tokio::{
-    net::{TcpStream, lookup_host},
-    process::Command,
-    runtime::Handle,
-    time::timeout,
-};
+use tokio::{process::Command, runtime::Handle};
 
 const LAN_TIMEOUT: Duration = Duration::from_millis(700);
 /// Machines named in the config may be anywhere, and on Tailscale the first
@@ -78,24 +74,18 @@ pub fn search(configured: Vec<String>, runtime: &Handle) -> Receiver<Found> {
 }
 
 async fn probe(address: String, via: Via, limit: Duration, found: Sender<Found>) {
-    let Ok(candidates) = lookup_host(pyonji_server::with_default_port(&address)).await else {
-        return;
-    };
-    for candidate in candidates {
-        let Ok(Ok(stream)) = timeout(limit, TcpStream::connect(candidate)).await else {
-            continue;
-        };
-        if let Ok((identity, sessions)) = transport::probe(stream, limit).await {
-            _ = found
-                .send(Found {
-                    identity,
-                    address,
-                    via,
-                    sessions,
-                })
-                .await;
-            return;
-        }
+    let ask = |stream| transport::probe(stream, limit);
+    if let Ok((identity, sessions)) =
+        transport::reach(&with_default_port(&address), limit, ask).await
+    {
+        _ = found
+            .send(Found {
+                identity,
+                address,
+                via,
+                sessions,
+            })
+            .await;
     }
 }
 

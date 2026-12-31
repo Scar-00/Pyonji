@@ -1,6 +1,6 @@
 //! A program running on a pseudo-terminal.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use async_channel::Sender;
@@ -17,10 +17,10 @@ pub struct Pty {
 pub struct Spec<'a> {
     pub rows: u16,
     pub cols: u16,
-    pub cwd: Option<&'a Path>,
+    pub cwd: Option<PathBuf>,
     pub program: &'a Program,
-    /// Replaces the environment inherited from the server.
-    pub env: Option<&'a [(String, String)]>,
+    /// The shell to run, if it is installed; else the user's own.
+    pub shell: Option<&'a str>,
 }
 
 impl Pty {
@@ -37,11 +37,10 @@ impl Pty {
             .context("failed to open pty pair")?;
 
         let mut cmd = match spec.program {
-            Program::Shell(shell) => {
-                let shell = shell.as_ref().and_then(|shell| which::which(shell).ok());
-                match shell {
+            Program::Shell => {
+                match spec.shell.and_then(|shell| which::which(shell).ok()) {
                     Some(shell) => CommandBuilder::new(shell),
-                    None => CommandBuilder::new(Self::default_shell(spec.env)),
+                    None => CommandBuilder::new(Self::default_shell()),
                 }
             }
             Program::Ssh { user, host } => {
@@ -51,10 +50,10 @@ impl Pty {
                 cmd
             }
         };
-        if let Some(path) = spec.cwd {
+        if let Some(path) = &spec.cwd {
             cmd.cwd(path);
         }
-        Self::set_session_env(&mut cmd, spec.env);
+        Self::set_session_env(&mut cmd);
 
         let name = cmd.get_argv()[0].to_string_lossy().into_owned();
         let child = pair
@@ -104,20 +103,13 @@ impl Pty {
         _ = self.killer.kill();
     }
 
-    /// Environment for a new session: the client's, if it sent one, or the
-    /// server's own, which is what terminals do on Unix. On Windows it is
-    /// rebuilt from the user's registered environment instead, as Explorer and
-    /// Windows Terminal do. Sessions then don't inherit whatever launched
+    /// Environment for a new session: the server's own, which is what
+    /// terminals do on Unix. On Windows it is rebuilt from the user's
+    /// registered environment instead, as Explorer and Windows Terminal do. Sessions then don't inherit whatever launched
     /// Pyonji (a shell's `PWD`, which cmd never updates and Starship prefers
     /// over the real directory; `CARGO_*` from `cargo run`, ...), and they
     /// see variables changed since the server started.
-    fn set_session_env(cmd: &mut CommandBuilder, env: Option<&[(String, String)]>) {
-        if let Some(env) = env {
-            cmd.env_clear();
-            for (key, value) in env {
-                cmd.env(key, value);
-            }
-        }
+    fn set_session_env(cmd: &mut CommandBuilder) {
         #[cfg(windows)]
         match windows_env::user_environment() {
             Ok(vars) => {
@@ -125,13 +117,7 @@ impl Pty {
                 for (key, value) in vars {
                     cmd.env(key, value);
                 }
-                windows_env::keep_inherited(cmd, |key| match env {
-                    Some(env) => env
-                        .iter()
-                        .find(|(name, _)| name == key)
-                        .map(|(_, value)| value.into()),
-                    None => std::env::var_os(key),
-                });
+                windows_env::keep_inherited(cmd, |key| std::env::var_os(key));
             }
             Err(error) => {
                 eprintln!("failed to load the user environment, inheriting the server's: {error:#}");
@@ -143,20 +129,14 @@ impl Pty {
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     }
 
-    fn default_shell(env: Option<&[(String, String)]>) -> String {
+    fn default_shell() -> String {
         let (variable, fallback) = if cfg!(windows) {
             ("COMSPEC", "cmd.exe")
         } else {
             ("SHELL", "bash")
         };
-        let shell = match env {
-            Some(env) => env
-                .iter()
-                .find(|(key, _)| key == variable)
-                .map(|(_, value)| value.clone()),
-            None => std::env::var(variable).ok(),
-        };
-        shell
+        std::env::var(variable)
+            .ok()
             .as_deref()
             .and_then(|shell| Path::new(shell).file_name())
             .map_or_else(|| fallback.into(), |name| name.to_string_lossy().into_owned())
@@ -502,7 +482,7 @@ mod tests {
         // Stand-ins for values inherited from a launching shell.
         cmd.env("TERM", "cygwin");
         cmd.env("TERM_PROGRAM", "WezTerm");
-        Pty::set_session_env(&mut cmd, None);
+        Pty::set_session_env(&mut cmd);
         assert_eq!(cmd.get_env("TERM"), Some("xterm-256color".as_ref()));
         assert_eq!(cmd.get_env("COLORTERM"), Some("truecolor".as_ref()));
         assert_eq!(cmd.get_env("TERM_PROGRAM"), Some("pyonji".as_ref()));
@@ -516,7 +496,7 @@ mod tests {
         assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
         let mut cmd = CommandBuilder::new("cmd.exe");
         cmd.env("PWD", "C:/somewhere/else");
-        Pty::set_session_env(&mut cmd, None);
+        Pty::set_session_env(&mut cmd);
         assert_eq!(cmd.get_env("CARGO_MANIFEST_DIR"), None);
         assert_eq!(cmd.get_env("PWD"), None);
         assert!(cmd.get_env("SystemRoot").is_some());

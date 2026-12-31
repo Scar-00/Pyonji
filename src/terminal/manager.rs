@@ -1,10 +1,12 @@
 use anyhow::{Context as _, Result};
 use mlua::prelude::*;
-use pyonji_protocol::{Cell, ClientMessage, Program, Screen, SessionInfo, Style, Update};
+use pyonji_protocol::{
+    Cell, ClientMessage, NewSession, Program, Screen, SessionInfo, Style, Update,
+};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
-    path::Path,
 };
 
 use crate::{
@@ -13,7 +15,7 @@ use crate::{
 };
 
 /// A machine sessions are on, for as long as this app runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct HostId(pub u32);
 
 impl HostId {
@@ -21,7 +23,7 @@ impl HostId {
     pub const LOCAL: Self = Self(0);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SessionId {
     pub host: HostId,
     /// What the server of that machine calls it.
@@ -177,9 +179,8 @@ impl SessionManager {
         host: HostId,
         rows: u16,
         cols: u16,
-        path: Option<&Path>,
+        cwd: Option<String>,
         program: Program,
-        env: Option<Vec<(String, String)>>,
     ) -> Result<SessionId> {
         let peer = self
             .peers
@@ -193,17 +194,16 @@ impl SessionManager {
             _ = peer.outgoing.send(ClientMessage::ReserveIds);
         }
         let title = match program {
-            Program::Shell(_) => "cmd",
+            Program::Shell => "cmd",
             Program::Ssh { .. } => "ssh",
         };
-        _ = peer.outgoing.send(ClientMessage::Create {
+        _ = peer.outgoing.send(ClientMessage::Create(NewSession {
             id,
             rows,
             cols,
-            cwd: path.map(|path| path.to_string_lossy().into_owned()),
+            cwd,
             program,
-            env,
-        });
+        }));
         let input = SessionInput::new(id, peer.outgoing.clone(), (rows, cols));
         let session = TerminalSession::new(input, Screen::blank(rows, cols), title.into());
         let id = SessionId { host, id };

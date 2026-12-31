@@ -8,7 +8,6 @@
 ---@class Server
 ---@field name string The name the palette lists it under.
 ---@field address string Host name or address, with a port if not 7717.
----@field key string What `pyonji-server key` prints on that machine.
 
 ---@alias Value<T> T | fun(): T
 
@@ -49,7 +48,8 @@
 ---@field ligatures ?Value<boolean> Join character sequences like -> into the font's ligatures (default true).
 ---@field status_height ?Value<number> Status bar height as a multiple of line_height (default 1.0).
 ---@field fullscreen ?Value<boolean> Start in fullscreen.
----@field default_cwd ?Value<string> Directory new sessions start in.
+---@field shell ?Value<string> Shell this machine's sessions run, by name or path (the user's own if left out).
+---@field default_cwd ?Value<string> Directory this machine's sessions start in, from the home directory if relative.
 ---@field ssh_sessions ?SshSession[] SSH targets to offer in the palette.
 ---@field servers ?Server[] Pyonji servers on other machines to offer in the palette.
 ---@field server_listen ?Value<string> Address to let other machines connect to this one's sessions at, like "0.0.0.0". Anyone on the local network or Tailscale can then use them. Read when the server starts.

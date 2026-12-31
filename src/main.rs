@@ -18,6 +18,7 @@ mod client;
 mod commands;
 mod config;
 mod discover;
+mod layout;
 mod logging;
 mod lua_complete;
 mod renderer;
@@ -40,7 +41,7 @@ use ui::components::{status_icon, toast};
 use ui::{PyTheme as _, Theme};
 
 use std::path::Path;
-use std::{array, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, anyhow};
 use async_channel::{Receiver, Sender};
@@ -62,7 +63,8 @@ use crate::logging::ResultLogExt as _;
 use crate::logging::TracingLogSubscriber;
 use crate::ui::DividerDrag;
 use crate::{
-    client::RemoteServer,
+    client::Server,
+    layout::Tabs,
     config::SshConnection,
     workspace::Workspace,
     ui::{OverlayScreen, StatusBar, StatusBarEvent, StatusBarMode},
@@ -94,9 +96,9 @@ struct Cli {
     /// starts it by itself when needed.
     #[arg(long)]
     server: bool,
-    /// With `--server`, let in apps on other machines at this address.
-    #[arg(long, value_name = "ADDRESS", requires = "server")]
-    listen: Option<String>,
+    /// With `--server`, take this machine's settings from this file.
+    #[arg(long, value_name = "FILE", requires = "server")]
+    config: Option<PathBuf>,
     /// Close every session on this machine and stop its server.
     #[arg(long)]
     stop_server: bool,
@@ -109,7 +111,8 @@ impl Cli {
         if self.server {
             Some(run(&|state| {
                 let options = pyonji_server::Options {
-                    listen: self.listen.clone(),
+                    config: self.config.clone().or_else(config::util::config_path),
+                    listen: None,
                     automatic: true,
                 };
                 pyonji_server::run(state, &options)
@@ -206,7 +209,7 @@ struct Pyonji {
     session_manager: SessionManager,
     /// The grid's colours, from the config's `colors`.
     pub terminal_colors: TerminalColors,
-    tabs: [Option<TerminalTab>; 9],
+    tabs: Tabs,
     current_tab: Option<usize>,
     detached_sessions: Vec<SessionId>,
     wheel_remainder: f32,
@@ -233,12 +236,9 @@ struct Pyonji {
     ligatures: bool,
     default_cwd: Option<PathBuf>,
     ssh_sessions: Vec<SshConnection>,
-    servers: Vec<RemoteServer>,
-    /// Where this machine's server lets in other machines, if at all.
-    server_listen: Option<String>,
+    servers: Vec<Server>,
     registered_callbacks: Vec<LuaAction>,
     editor: Option<String>,
-    desired_shell: Option<String>,
 }
 
 impl Pyonji {
@@ -294,7 +294,7 @@ impl Pyonji {
             workspace: Workspace::default(),
             session_manager: SessionManager::default(),
             terminal_colors: TerminalColors::DEFAULT,
-            tabs: array::from_fn(|_| None),
+            tabs: Tabs::default(),
             current_tab: Some(0),
             detached_sessions: vec![],
             wheel_remainder: 0.0,
@@ -305,7 +305,14 @@ impl Pyonji {
             overlay: cx.new(|cx| Overlay::new(py.clone(), window, cx)),
 
             _event_loop_task: Self::spawn_event_loop(rx, window, cx),
-            _subscriptions: smallvec![],
+            // Whichever comes first when the app is closed.
+            _subscriptions: smallvec![
+                cx.on_app_quit(|this, _| {
+                    this.save_layout();
+                    std::future::ready(())
+                }),
+                cx.on_release(|this, _| this.save_layout()),
+            ],
 
             font_family: None,
             text_family: None,
@@ -315,10 +322,8 @@ impl Pyonji {
             default_cwd: None,
             ssh_sessions: vec![],
             servers: vec![],
-            server_listen: None,
             registered_callbacks: vec![],
             editor: None,
-            desired_shell: None,
         }
     }
 
@@ -446,7 +451,7 @@ impl Pyonji {
                 if let Err(e) = config::load(this, window, cx) {
                     window.dispatch_action(Box::new(PushError::new(e)), cx);
                 }
-                this.connect_local(window, cx);
+                this.restore(window, cx);
             });
         })
         .detach()
@@ -731,7 +736,7 @@ impl Pyonji {
 impl Render for Pyonji {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         profile_scope!("ui.root.render");
-        self.sync_workspace();
+        self.sync_workspace(cx);
         let dimmed = window.has_active_dialog(cx);
         let theme = cx.theme();
         // The grid dims itself under a dialog; the frame around it follows,
@@ -1064,22 +1069,15 @@ impl Pyonji {
         self.place_session(id, slot, parent, cx)
     }
 
-    /// Start a shell that has yet to be placed in a tab.
+    /// Start a shell that has yet to be placed in a tab. The machine's own
+    /// config says which, and where unless `dir` does.
     fn start_shell(
         &mut self,
         host: HostId,
         dir: Option<&Path>,
         cx: &Context<Self>,
     ) -> Result<SessionId> {
-        // Settings about this machine mean nothing to another.
-        let local = host == HostId::LOCAL;
-        let dir = dir.or(self.default_cwd.as_deref().filter(|_| local));
-        let dir = match dir {
-            Some(dir) if local => Some(dir.absolutize()?.into_owned()),
-            dir => dir.map(Path::to_path_buf),
-        };
-        let program = Program::Shell(self.desired_shell.clone());
-        self.start_session(host, dir.as_deref(), program, cx)
+        self.start_session(host, dir, Program::Shell, cx)
     }
 
     fn start_session(
@@ -1091,13 +1089,9 @@ impl Pyonji {
     ) -> Result<SessionId> {
         let terminal = self.terminal.read(cx);
         let (rows, cols) = (terminal.rows.max(1), terminal.cols.max(1));
-        let env = (host == HostId::LOCAL).then(|| {
-            std::env::vars_os()
-                .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-                .collect()
-        });
+        let dir = dir.map(|dir| dir.to_string_lossy().into_owned());
         self.session_manager
-            .create_session(host, rows, cols, dir, program, env)
+            .create_session(host, rows, cols, dir, program)
     }
 
     fn place_session(

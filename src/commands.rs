@@ -8,7 +8,7 @@ use crate::{
     config::{self, LuaAction},
     logging::ResultLogExt as _,
     config::SshConnection,
-    client::RemoteServer,
+    client::Server,
     terminal::SessionId,
     ui::{OverlayScreen, StatusBarMode},
     workspace::Place,
@@ -579,7 +579,7 @@ fn builtins() -> Vec<Command> {
 }
 
 /// Nothing to offer until the config names a server to switch to.
-fn from_servers(servers: &[RemoteServer]) -> Vec<Command> {
+fn from_servers(servers: &[Server]) -> Vec<Command> {
     let command = |name: &str, summary: String| {
         let target = name.to_string();
         Command::new(

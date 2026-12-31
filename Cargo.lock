@@ -5803,6 +5803,7 @@ dependencies = [
  "clap",
  "dirs 6.0.0",
  "libc",
+ "mlua",
  "portable-pty",
  "pyonji-protocol",
  "serde",

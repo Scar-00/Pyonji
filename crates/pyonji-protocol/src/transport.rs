@@ -14,7 +14,7 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::{
-        TcpStream,
+        TcpStream, lookup_host,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
     time::timeout,
@@ -149,6 +149,45 @@ async fn ask(stream: TcpStream, what: u8) -> io::Result<(Reader, Writer, u16)> {
     }
 }
 
+/// Connect to `address` and `open` the connection, at the first of the places
+/// a name may stand for where that works.
+pub async fn reach<T, F>(
+    address: &str,
+    limit: Duration,
+    open: impl Fn(TcpStream) -> F,
+) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    let describe = |what, error: io::Error| {
+        io::Error::new(error.kind(), format!("{what} {address} ({error})"))
+    };
+    let places = lookup_host(address)
+        .await
+        .map_err(|error| describe("can't find", error))?;
+    let mut failure = io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("{address} stands for no address"),
+    );
+    let mut refused = false;
+    for place in places {
+        let connecting = timeout(limit, TcpStream::connect(place)).await;
+        match connecting.unwrap_or_else(|_| Err(timed_out("it did not answer"))) {
+            Ok(stream) => match open(stream).await {
+                Ok(opened) => return Ok(opened),
+                Err(error) => {
+                    failure = error;
+                    refused = true;
+                }
+            },
+            // What a server had to say matters more than where there is none.
+            Err(error) if !refused => failure = describe("nothing answers at", error),
+            Err(_) => {}
+        }
+    }
+    Err(failure)
+}
+
 async fn within<T>(
     limit: Duration,
     exchange: impl Future<Output = io::Result<T>>,
@@ -189,13 +228,13 @@ pub async fn stop(stream: TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-/// The server's side of a new connection. Only a client that is `local` may
-/// stop it.
+/// The server's side of a new connection. Only a client on the same machine
+/// `may_stop` it.
 pub async fn accept(
     stream: TcpStream,
     identity: &Identity,
     sessions: impl FnOnce() -> Vec<SessionInfo>,
-    local: bool,
+    may_stop: bool,
 ) -> io::Result<Opening> {
     within(OPENING_TIMEOUT, async {
         let (mut reader, mut writer) = start(stream)?;
@@ -217,7 +256,7 @@ pub async fn accept(
                 writer.write(&sessions()).await?;
                 Ok(Opening::Probe)
             }
-            (OPEN_STOP, _) if local => {
+            (OPEN_STOP, _) if may_stop => {
                 say(&mut writer, REPLY_OK).await?;
                 Ok(Opening::Stop)
             }
@@ -303,7 +342,7 @@ mod tests {
     }
 
     async fn with_server<T>(
-        local: bool,
+        may_stop: bool,
         client: impl AsyncFnOnce(TcpStream) -> T,
     ) -> (io::Result<Opening>, T) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -311,7 +350,7 @@ mod tests {
         tokio::join!(
             async {
                 let stream = listener.accept().await.unwrap().0;
-                accept(stream, &identity(), Vec::new, local).await
+                accept(stream, &identity(), Vec::new, may_stop).await
             },
             async { client(TcpStream::connect(address).await.unwrap()).await }
         )
@@ -350,12 +389,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_same_machine_can_stop_a_server() {
+    async fn only_those_who_may_can_stop_a_server() {
         let (opening, stopped) = with_server(true, stop).await;
         assert!(matches!(opening, Ok(Opening::Stop)) && stopped.is_ok());
         let (opening, stopped) = with_server(false, stop).await;
         assert!(opening.is_err());
         assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn what_a_server_answers_is_told_rather_than_where_there_is_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let limit = Duration::from_secs(5);
+        let refuse = |_| async { Err::<(), _>(invalid("no")) };
+        let error = reach(&address, limit, refuse).await.unwrap_err();
+        assert_eq!(error.to_string(), "no");
+        drop(listener);
+        let error = reach(&address, limit, refuse).await.unwrap_err();
+        assert!(error.to_string().starts_with("nothing answers at"), "{error}");
     }
 
     #[tokio::test]

@@ -3,14 +3,13 @@ use std::{
     io,
     num::NonZeroU16,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use pyonji_protocol::{
-    ClientMessage, Layout, Program, Screen, ServerMessage, SessionInfo, SessionRef,
-    TerminalColors,
+    ClientMessage, NewSession, Program, Screen, ServerMessage, SessionInfo, TerminalColors,
     transport::{Writer, encode},
 };
 use tokio::sync::Notify;
@@ -19,6 +18,7 @@ use crate::{
     outbox::{Frame, Next, Outbox},
     pty::{Pty, Spec},
     replies::Replies,
+    settings::Settings,
     view,
 };
 
@@ -43,9 +43,6 @@ struct Client {
     ids: BTreeSet<u64>,
     /// The sessions it wants drawn.
     watched: BTreeSet<u64>,
-    /// The newest revision of the layout this client didn't make itself.
-    /// Changes based on an older one would undo someone else's.
-    foreign_revision: u64,
     /// The line at the top of its view of each session it has scrolled back.
     scrolled: BTreeMap<u64, u64>,
 }
@@ -56,16 +53,12 @@ pub struct State {
     sessions: BTreeMap<u64, Session>,
     next_client: u64,
     next_session: u64,
-    revision: u64,
-    layout: Layout,
-    /// The layout has changed since it was last written down.
-    unsaved: bool,
     colors: Option<TerminalColors>,
     /// Told to every client that connects.
     pub notice: Option<String>,
     pub stopping: bool,
-    /// Something [`run`](crate::run) looks after has changed: whether there
-    /// is anyone or anything here, the layout, or `stopping`.
+    /// Whether there is anyone or anything here, or `stopping`, may have
+    /// changed.
     changed: Arc<Notify>,
 }
 
@@ -184,60 +177,6 @@ impl State {
         ids
     }
 
-    fn set_layout(&mut self, author: u64, base: u64, mut layout: Layout) {
-        let Some(client) = self.clients.get(&author) else {
-            return;
-        };
-        if base < client.foreign_revision {
-            client.outbox.push(Arc::new(encode(&ServerMessage::Layout {
-                revision: self.revision,
-                layout: self.layout.clone(),
-            })));
-            return;
-        }
-        // Only the clients know what other machines have.
-        layout.retain(|session| {
-            session.server.is_some() || self.sessions.contains_key(&session.id)
-        });
-        if layout == self.layout {
-            return;
-        }
-        self.revision += 1;
-        self.layout = layout;
-        self.touch_layout();
-        for (id, client) in &mut self.clients {
-            if *id != author {
-                client.foreign_revision = self.revision;
-            }
-        }
-        self.broadcast(
-            &ServerMessage::Layout {
-                revision: self.revision,
-                layout: self.layout.clone(),
-            },
-            Some(author),
-        );
-    }
-
-    /// Take over what still holds of a layout from before this server.
-    pub fn restore_layout(&mut self, mut layout: Layout) {
-        layout.retain(|session| session.server.is_some());
-        self.layout = layout;
-    }
-
-    fn touch_layout(&mut self) {
-        self.unsaved = true;
-        self.changed.notify_one();
-    }
-
-    pub fn is_unsaved(&self) -> bool {
-        self.unsaved
-    }
-
-    pub fn unsaved_layout(&mut self) -> Option<Layout> {
-        std::mem::take(&mut self.unsaved).then(|| self.layout.clone())
-    }
-
     fn session_infos(&self) -> Vec<SessionInfo> {
         self.sessions
             .iter()
@@ -253,9 +192,7 @@ impl State {
         let session = self.sessions.remove(&id);
         self.scroll_all_to_end(id);
         if session.is_some() || error.is_some() {
-            // Clients take it out of their own layout the same way.
-            self.layout.retain(|other| *other != SessionRef::local(id));
-            self.touch_layout();
+            self.changed.notify_one();
             self.broadcast(&ServerMessage::Closed { id, error }, None);
         }
         session
@@ -293,20 +230,17 @@ impl Shared {
 
     /// Add a client. The first thing in its outbox is everything it needs to
     /// know.
-    pub fn join(&self, instance: u64, colors: TerminalColors) -> (u64, Arc<Outbox>) {
+    pub fn join(&self, instance: u64) -> (u64, Arc<Outbox>) {
         let outbox = Arc::<Outbox>::default();
         let mut state = self.lock();
         let id = state.next_client;
         state.next_client += 1;
-        state.colors = Some(colors);
-        let revision = state.revision;
         state.clients.insert(
             id,
             Client {
                 outbox: outbox.clone(),
                 ids: BTreeSet::new(),
                 watched: BTreeSet::new(),
-                foreign_revision: revision,
                 scrolled: BTreeMap::new(),
             },
         );
@@ -314,8 +248,6 @@ impl Shared {
         outbox.push(Arc::new(encode(&ServerMessage::Welcome {
             instance,
             sessions: state.session_infos(),
-            revision,
-            layout: state.layout.clone(),
             ids,
             notice: state.notice.clone(),
         })));
@@ -366,28 +298,9 @@ impl Shared {
         let mut state = self.lock();
         let state = &mut *state;
         match message {
-            ClientMessage::Hello { colors } | ClientMessage::Colors(colors) => {
-                state.colors = Some(colors);
-            }
-            ClientMessage::Create {
-                id,
-                rows,
-                cols,
-                cwd,
-                program,
-                env,
-            } => {
-                // Only ids given to this client, and each only once.
-                let reserved = state
-                    .clients
-                    .get_mut(&client)
-                    .is_some_and(|client| {
-                        client.ids.remove(&id) && client.watched.insert(id)
-                    });
-                if reserved {
-                    self.create(state, client, id, (rows, cols), cwd, &program, env.as_deref());
-                }
-            }
+            // Comes with what the config says, by way of `create`.
+            ClientMessage::Create(_) => {}
+            ClientMessage::Colors(colors) => state.colors = Some(colors),
             ClientMessage::Input { id, data } => {
                 if let Some(session) = state.sessions.get(&id) {
                     session.pty.write(data);
@@ -461,7 +374,6 @@ impl Shared {
                     tokio::task::spawn_blocking(move || drop(session));
                 }
             }
-            ClientMessage::SetLayout { base, layout } => state.set_layout(client, base, layout),
             ClientMessage::ReserveIds => {
                 let ids = state.reserve_ids(client);
                 if let Some(client) = state.clients.get(&client) {
@@ -471,25 +383,32 @@ impl Shared {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
-    fn create(
-        &self,
-        state: &mut State,
-        client: u64,
-        id: u64,
-        (rows, cols): (u16, u16),
-        cwd: Option<String>,
-        program: &Program,
-        env: Option<&[(String, String)]>,
-    ) {
+    /// Start a session, unless its id isn't one given to this client and used
+    /// for the first time.
+    pub fn create(&self, client: u64, new: NewSession, settings: &Settings) {
+        let NewSession {
+            id,
+            rows,
+            cols,
+            cwd,
+            program,
+        } = new;
+        let mut state = self.lock();
+        let reserved = state
+            .clients
+            .get_mut(&client)
+            .is_some_and(|client| client.ids.remove(&id) && client.watched.insert(id));
+        if !reserved {
+            return;
+        }
         let (rows, cols) = size(rows, cols);
-        let cwd = cwd.map(PathBuf::from);
+        let cwd = cwd.as_deref().or(settings.default_cwd.as_deref());
         let spec = Spec {
             rows: rows.get(),
             cols: cols.get(),
-            cwd: cwd.as_deref(),
-            program,
-            env,
+            cwd: cwd.map(directory),
+            program: &program,
+            shell: settings.shell.as_deref(),
         };
         let (printing, exiting) = (self.clone(), self.clone());
         // Both wait for the state, so not before the session is in it.
@@ -513,7 +432,7 @@ impl Shared {
             top: 0,
             revision: 0,
             title: match program {
-                Program::Shell(_) => "cmd".into(),
+                Program::Shell => "cmd".into(),
                 Program::Ssh { .. } => "ssh".into(),
             },
             name: None,
@@ -554,6 +473,18 @@ impl Shared {
     }
 }
 
+/// The directory meant by `path`. It is relative to the user's home, which `~`
+/// stands for as well.
+fn directory(path: &str) -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_default();
+    let below = match path.strip_prefix('~') {
+        Some("") => return home,
+        Some(rest) => rest.strip_prefix(['/', '\\']).unwrap_or(path),
+        None => path,
+    };
+    home.join(Path::new(below))
+}
+
 pub fn host_name() -> String {
     let from_env = |key| std::env::var(key).ok().filter(|name| !name.is_empty());
     from_env("HOSTNAME")
@@ -562,4 +493,20 @@ pub fn host_name() -> String {
         // macOS has neither.
         .or_else(|| String::from_utf8(Command::new("hostname").output().ok()?.stdout).ok())
         .map_or_else(|| "server".into(), |name| name.trim().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::directory;
+
+    #[test]
+    fn directories_start_from_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(directory("~"), home);
+        assert_eq!(directory("~/dev"), home.join("dev"));
+        assert_eq!(directory("dev"), home.join("dev"));
+        assert_eq!(directory("~other"), home.join("~other"));
+        let elsewhere = std::env::temp_dir();
+        assert_eq!(directory(elsewhere.to_str().unwrap()), elsewhere);
+    }
 }

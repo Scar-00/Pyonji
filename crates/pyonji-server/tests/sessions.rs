@@ -2,46 +2,52 @@
 #![cfg(unix)]
 
 use std::{
-    io,
+    fs, io,
+    net::TcpListener,
     ops::Range,
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use pyonji_protocol::{
-    ClientMessage, Layout, PaneLayout, Program, Screen, ServerMessage, ServerRef, SessionInfo, SessionRef,
-    Spot, StateDir, TabLayout, TerminalColors,
+    ClientMessage, NewSession, Program, Screen, ServerMessage, SessionInfo, Spot, StateDir,
     transport::{self, Reader, Writer},
 };
 use pyonji_server::Options;
 use serde::de::DeserializeOwned;
 use tokio::runtime::{self, Runtime};
 
+const CONFIG: &str = "py:config({ shell = 'sh', default_cwd = '/' })";
+
 struct Server {
-    dir: Option<tempfile::TempDir>,
+    dir: tempfile::TempDir,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Server {
     fn start() -> Self {
-        Self::start_in(tempfile::tempdir().unwrap())
+        Self::with_config(CONFIG)
     }
 
-    fn start_in(dir: tempfile::TempDir) -> Self {
+    fn with_config(config: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
         let state = StateDir::at(dir.path()).unwrap();
+        let path = dir.path().join("init.lua");
+        fs::write(&path, config).unwrap();
         let options = Options {
+            config: Some(path),
             listen: None,
             automatic: true,
         };
         let thread = thread::spawn(move || pyonji_server::run(&state, &options).unwrap());
         Self {
-            dir: Some(dir),
+            dir,
             thread: Some(thread),
         }
     }
 
     fn state(&self) -> StateDir {
-        StateDir::at(self.dir.as_ref().unwrap().path()).unwrap()
+        StateDir::at(self.dir.path()).unwrap()
     }
 
     fn connect(&self) -> Client {
@@ -56,14 +62,8 @@ impl Server {
     }
 }
 
-impl Server {
-    /// Stop it, keeping what it wrote down.
-    fn stop(mut self) -> tempfile::TempDir {
-        self.end();
-        self.dir.take().unwrap()
-    }
-
-    fn end(&mut self) {
+impl Drop for Server {
+    fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
             // It may not have got around to listening yet.
             while pyonji_server::stop(&self.state()).is_err() {
@@ -74,21 +74,14 @@ impl Server {
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.end();
-    }
-}
-
 /// One that does a single thing at a time, for the tests to be plain.
 struct Client {
     runtime: Runtime,
     reader: Reader,
     writer: Writer,
     sessions: Vec<SessionInfo>,
-    revision: u64,
-    layout: Layout,
     ids: Range<u64>,
+    notice: Option<String>,
 }
 
 impl Client {
@@ -96,19 +89,19 @@ impl Client {
         let runtime = runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let running = state.running().ok_or(io::ErrorKind::NotFound)?;
+        let address = running.address().to_string();
         let (reader, writer, welcome) = runtime.block_on(async {
-            let stream = pyonji_server::connect_local(state).await?;
-            let (mut reader, mut writer) = transport::connect(stream).await?;
-            let colors = TerminalColors::DEFAULT;
-            writer.write(&ClientMessage::Hello { colors }).await?;
+            let limit = Duration::from_secs(5);
+            let (mut reader, writer) =
+                transport::reach(&address, limit, transport::connect).await?;
             let welcome = reader.read().await?;
             io::Result::Ok((reader, writer, welcome))
         })?;
         let ServerMessage::Welcome {
             sessions,
-            revision,
-            layout,
             ids,
+            notice,
             ..
         } = welcome
         else {
@@ -119,9 +112,8 @@ impl Client {
             reader,
             writer,
             sessions,
-            revision,
-            layout,
             ids,
+            notice,
         })
     }
 
@@ -135,18 +127,13 @@ impl Client {
 
     fn shell(&mut self) -> u64 {
         let id = self.ids.next().unwrap();
-        self.send(&ClientMessage::Create {
+        self.send(&ClientMessage::Create(NewSession {
             id,
             rows: 24,
             cols: 80,
-            cwd: Some("/".into()),
-            program: Program::Shell(Some("sh".into())),
-            env: Some(vec![
-                ("PATH".into(), std::env::var("PATH").unwrap()),
-                ("PS1".into(), "$ ".into()),
-                ("MARK".into(), "from-client".into()),
-            ]),
-        });
+            cwd: None,
+            program: Program::Shell,
+        }));
         id
     }
 
@@ -201,45 +188,29 @@ fn settled(screen: &Screen) -> bool {
     contents(screen).trim_end().ends_with('$')
 }
 
-fn single_tab(id: u64) -> Layout {
-    Layout {
-        current_tab: Some(0),
-        tabs: vec![Some(TabLayout {
-            root: PaneLayout::Leaf(SessionRef::local(id)),
-            active: SessionRef::local(id),
-            focused: false,
-        })],
-    }
-}
-
 #[test]
-fn sessions_and_layout_outlive_their_clients() {
+fn sessions_outlive_their_clients() {
     let server = Server::start();
     let mut client = server.connect();
     assert!(client.sessions.is_empty());
     let id = client.shell();
-    client.send(&ClientMessage::SetLayout {
-        base: client.revision,
-        layout: single_tab(id),
-    });
     client.send(&ClientMessage::Rename {
         id,
         name: Some("work".into()),
     });
     let mut screen = Screen::default();
-    client.run(id, "echo $MARK-$((40+2)); cd /tmp");
-    client.wait_for_text(id, &mut screen, "from-client-42");
+    client.run(id, "echo $PWD-$((40+2)); cd /tmp");
+    client.wait_for_text(id, &mut screen, "/-42");
     drop(client);
 
     let mut client = server.connect();
-    assert_eq!(client.layout, single_tab(id));
     let [info] = &client.sessions[..] else {
         panic!("expected the session");
     };
     assert_eq!((info.id, info.name.as_deref()), (id, Some("work")));
     client.send(&ClientMessage::Watch(vec![id]));
     let mut screen = Screen::default();
-    client.wait_for_text(id, &mut screen, "from-client-42");
+    client.wait_for_text(id, &mut screen, "/-42");
     // The same shell, not a new one.
     client.run(id, "echo in:$PWD");
     client.wait_for_text(id, &mut screen, "in:/tmp");
@@ -281,14 +252,13 @@ fn clients_share_a_session_and_the_latest_sizes_it() {
     assert_eq!(first, second);
 
     // Session ids belong to whoever they were given to.
-    two.send(&ClientMessage::Create {
+    two.send(&ClientMessage::Create(NewSession {
         id: one.ids.start,
         rows: 24,
         cols: 80,
         cwd: None,
-        program: Program::Shell(None),
-        env: None,
-    });
+        program: Program::Shell,
+    }));
     one.send(&ClientMessage::Kill { id });
     let closed = two.wait(|message| match message {
         ServerMessage::Closed { id, .. } => Some(id),
@@ -299,50 +269,10 @@ fn clients_share_a_session_and_the_latest_sizes_it() {
 }
 
 #[test]
-fn a_layout_change_that_missed_another_is_refused() {
-    let server = Server::start();
-    let mut one = server.connect();
-    let mut two = server.connect();
-    let (a, b) = (one.shell(), two.shell());
-    let created = |message| match message {
-        ServerMessage::Created(info) => Some(info.id),
-        _ => None,
-    };
-    assert_eq!(two.wait(created), a);
-    assert_eq!(one.wait(created), b);
-
-    one.send(&ClientMessage::SetLayout {
-        base: one.revision,
-        layout: single_tab(a),
-    });
-    // A client's own changes don't make its next one stale.
-    one.send(&ClientMessage::SetLayout {
-        base: one.revision,
-        layout: single_tab(b),
-    });
-    let layout = |message| match message {
-        ServerMessage::Layout { revision, layout } => Some((revision, layout)),
-        _ => None,
-    };
-    assert_eq!(two.wait(layout).1, single_tab(a));
-    let (revision, current) = two.wait(layout);
-    assert_eq!(current, single_tab(b));
-    two.send(&ClientMessage::SetLayout {
-        base: revision - 1,
-        layout: single_tab(a),
-    });
-    assert_eq!(two.wait(layout), (revision, single_tab(b)));
-}
-
-#[test]
-fn an_exiting_shell_leaves_the_layout() {
+fn an_exiting_shell_ends_its_session() {
     let server = Server::start();
     let mut client = server.connect();
     let id = client.shell();
-    client.send(&ClientMessage::SetLayout {
-        base: client.revision,
-        layout: single_tab(id),
-    });
     client.run(id, "exit");
     client.wait(|message| match message {
         ServerMessage::Closed { id: closed, error } => {
@@ -354,7 +284,6 @@ fn an_exiting_shell_leaves_the_layout() {
     drop(client);
     let client = server.connect();
     assert!(client.sessions.is_empty());
-    assert_eq!(client.layout.tabs, [None]);
 }
 
 #[test]
@@ -463,34 +392,42 @@ fn only_watched_sessions_are_drawn() {
 }
 
 #[test]
-fn panes_of_other_machines_outlive_the_server() {
-    let dir = tempfile::tempdir().unwrap();
-    let elsewhere = SessionRef {
-        server: Some(ServerRef {
-            name: "pi".into(),
-            address: "192.168.1.5".into(),
-            instance: 9,
-        }),
-        id: 0,
-    };
-    let remote_tab = TabLayout {
-        root: PaneLayout::Leaf(elsewhere.clone()),
-        active: elsewhere,
-        focused: false,
-    };
-    let server = Server::start_in(dir);
+fn the_config_says_how_sessions_start_and_who_gets_in() {
+    let server = Server::with_config(
+        "py:config({ shell = 'sh', default_cwd = '/usr', server_listen = '0.0.0.0:0' })",
+    );
     let mut client = server.connect();
     let id = client.shell();
-    let mut layout = single_tab(id);
-    layout.tabs.push(Some(remote_tab.clone()));
-    client.send(&ClientMessage::SetLayout {
-        base: client.revision,
-        layout,
-    });
-    // Its own sessions aren't taken for those of others, and the other way.
-    client.send(&ClientMessage::Kill { id });
-    client.wait(|message| matches!(message, ServerMessage::Closed { .. }).then_some(()));
-    let server = Server::start_in(server.stop());
+    client.run(id, "echo in:$PWD-$((40+2))");
+    client.wait_for_text(id, &mut Screen::default(), "in:/usr-42");
+
+    // As it is by then, and with a directory asked for before the config's.
+    let path = server.dir.path().join("init.lua");
+    fs::write(&path, "py:config({ default_cwd = '/tmp' })").unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(SystemTime::now() + Duration::from_secs(9))
+        .unwrap();
+    for (cwd, expected) in [(None, "in:/tmp-42"), (Some("/usr"), "in:/usr-42")] {
+        let id = client.ids.next().unwrap();
+        client.send(&ClientMessage::Create(NewSession {
+            id,
+            rows: 24,
+            cols: 80,
+            cwd: cwd.map(str::to_owned),
+            program: Program::Shell,
+        }));
+        client.run(id, "echo in:$PWD-$((40+2))");
+        client.wait_for_text(id, &mut Screen::default(), expected);
+    }
+}
+
+#[test]
+fn a_server_that_cannot_let_others_in_still_serves_its_machine() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap();
+    let config = format!("py:config({{ server_listen = '{address}' }})");
+    let server = Server::with_config(&config);
     let client = server.connect();
-    assert_eq!(client.layout.tabs, [None, Some(remote_tab)]);
+    let notice = client.notice.expect("a notice");
+    assert!(notice.contains(&address.to_string()), "{notice}");
 }

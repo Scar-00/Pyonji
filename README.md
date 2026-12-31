@@ -20,7 +20,7 @@ A terminal emulator whose grid is drawn on the GPU, configured from Lua.
   or underline — so applications that set it are honoured.
 - **IME preedit** and clipboard paste on <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>.
 - **Sessions that outlive the window.** A server in the background keeps the
-  shells, their screens and the tab layout. Close the app and open it again
+  shells and their screens, and the app remembers its tabs. Close the app and open it again
   and everything is where it was.
 - **Many machines in one window.** Every pane can be on another machine that
   runs a server, found on the local network or Tailscale.
@@ -96,7 +96,7 @@ cargo run --release -- ~/dev/project
 
 The single optional positional argument is the directory the first session
 opens in. Without it, `default_cwd` from the config is used, falling back to
-the process working directory.
+the home directory. Relative ones in the config start from there too.
 
 ### Sessions and servers
 
@@ -109,16 +109,24 @@ only the cells it shows and is sent what changes about them, at most 125 times
 a second, so output nobody could follow is never sent. Scrolling back and
 copying ask the server.
 
-Tabs and splits can hold sessions of several machines side by side. The
-server of the machine the app runs on keeps the layout, along with which
-machine each pane is on, and the app connects to every machine it needs. So
-closing the app, or restarting its machine, loses no session that runs
-elsewhere: it is back in its pane once its machine answers.
+Tabs and splits can hold sessions of several machines side by side, and the
+app connects to every machine it needs. This one is no different from the
+rest, except that its server is started if none is running. Servers know
+nothing of tabs: the app keeps the layout, along with which machine each pane
+is on, in `layout.json` in the user's data directory. So closing the app, or
+restarting its machine, loses no session that runs elsewhere: it is back in
+its pane once its machine answers.
 
-Several windows on one machine share its tabs and splits, but each has its own
-tab in front. Windows on different machines have layouts of their own and can
-still show the same session. It takes the size of the window that last used
-it.
+Every window arranges sessions as it likes, on the same machine too, where the
+next one to open starts from the layout saved last. A session another window
+started is listed with the detached ones. One shown in several windows takes
+the size of the window that last used it.
+
+A server reads `shell`, `default_cwd` and `server_listen` from the config of
+its own machine, so sessions start the way that machine has it whoever opens
+them. The first two count for the next session once they are changed. For this
+it runs the whole config, with a `py` that does nothing else. Sessions get the
+environment the server was started with, or on Windows the user's current one.
 
 | Command | |
 |---|---|
@@ -133,6 +141,9 @@ cargo build --locked --release -p pyonji-server
 pyonji-server                    # port 7717; `--listen ADDRESS` changes that
 pyonji-server stop
 ```
+
+It reads the config where an installed app keeps it, if there is one, or the
+file given with `--config`.
 
 Or, to share the sessions of a machine that runs the app, set
 `server_listen = "0.0.0.0"` in its config. That is read when its server
@@ -199,7 +210,8 @@ py:config({
     line_height = 1.1,      -- a multiple of font_size
     ligatures = true,       -- join -> != and the like, if the font has ligatures
     fullscreen = false,
-    default_cwd = nil,
+    shell = nil,            -- a name or path; nil for the user's own
+    default_cwd = nil,      -- where sessions start; nil for the home directory
     editor = "nvim",        -- typed into a session when the opener picks a file
     ssh_sessions = {
         { name = "server", user_name = "root", ip = "192.168.1.100" },

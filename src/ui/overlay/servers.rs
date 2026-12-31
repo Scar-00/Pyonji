@@ -7,7 +7,7 @@ use std::ops::Range;
 use crate::{
     Next, Prev, Pyonji, Submit,
     assets::PyonjiAsset,
-    client::RemoteServer,
+    client::Server,
     discover::{self, Found, Via},
     ui::{
         PyTheme as _,
@@ -20,6 +20,7 @@ use crate::{
     workspace::{Place, What},
 };
 use gpui::{prelude::*, *};
+use pyonji_protocol::endpoint::with_default_port;
 use gpui_base::{Button, actions::Cancel, h_flex, v_flex};
 use gpui_tokio::Tokio;
 use gpui_component::{
@@ -46,8 +47,7 @@ pub fn init(cx: &mut App) {
 #[derive(Clone)]
 struct Entry {
     kind: Kind,
-    /// `None` is this machine.
-    server: Option<RemoteServer>,
+    server: Server,
     instance: Option<u64>,
     title: String,
     detail: String,
@@ -76,8 +76,7 @@ enum Note {
 impl Entry {
     /// Tells entries apart while others come and go around them.
     fn key(&self) -> String {
-        let address = self.server.as_ref().map(RemoteServer::full_address);
-        let address = address.unwrap_or_default();
+        let address = self.server.full_address();
         match self.kind {
             Kind::Session(id) => format!("{address}/{id}"),
             _ => address,
@@ -85,9 +84,8 @@ impl Entry {
     }
 
     fn matches(&self, query: &str) -> bool {
-        let address = self.server.as_ref().map(|server| &server.address);
         self.title.to_lowercase().contains(query)
-            || address.is_some_and(|address| address.to_lowercase().contains(query))
+            || !self.server.is_local() && self.server.address.to_lowercase().contains(query)
     }
 
     fn what(&self) -> What {
@@ -167,7 +165,7 @@ impl ServersView {
         self.search = Some(cx.spawn(async move |this, cx| {
             // Only now, as the app may have been what opened this.
             let configured = pyonji.read_with(cx, |py, _| {
-                py.servers.iter().map(RemoteServer::full_address).collect()
+                py.servers.iter().map(Server::full_address).collect()
             });
             let results = discover::search(configured.unwrap_or_default(), &runtime);
             while let Ok(found) = results.recv().await {
@@ -187,7 +185,7 @@ impl ServersView {
             .found
             .iter_mut()
             .find(|known| known.identity.id == found.identity.id);
-        let address = |found: &Found| pyonji_server::with_default_port(&found.address);
+        let address = |found: &Found| with_default_port(&found.address);
         match known {
             // At home both ways lead to it, and the direct one is quicker. The
             // config knows best.
@@ -216,7 +214,7 @@ impl ServersView {
         let py = util::read!(self.pyonji, cx);
         let here = Entry {
             kind: Kind::Machine,
-            server: None,
+            server: Server::at(Server::LOCAL),
             instance: None,
             title: "This machine".into(),
             detail: "new session here".into(),
@@ -256,7 +254,7 @@ impl ServersView {
 
         // Then those that were found, or are only named in the config.
         for found in &self.found {
-            let server = RemoteServer {
+            let server = Server {
                 name: found.identity.host.clone(),
                 address: found.address.clone(),
             };
@@ -270,8 +268,7 @@ impl ServersView {
             let known = machines.iter_mut().find(|machine| {
                 let entry = &machine.entry;
                 entry.instance == instance
-                    || entry.server.as_ref().map(RemoteServer::full_address)
-                        == Some(server.full_address())
+                    || entry.server.full_address() == server.full_address()
             });
             let sessions = found.sessions.iter().flatten().map(|info| {
                 let title = info.name.as_ref().unwrap_or(&info.title).clone();
@@ -305,10 +302,10 @@ impl ServersView {
         }
         for server in &py.servers {
             let address = server.full_address();
-            let listed = machines.iter().any(|machine| {
-                let known = machine.entry.server.as_ref();
-                known.is_some_and(|known| known.full_address() == address)
-            }) || self.is_elsewhere(&address);
+            let listed = machines
+                .iter()
+                .any(|machine| machine.entry.server.full_address() == address)
+                || self.is_elsewhere(&address);
             if !listed {
                 machines.push(Machine {
                     entry: Self::machine(server.clone(), None, None),
@@ -324,12 +321,12 @@ impl ServersView {
         self.aliases.iter().any(|alias| alias == address)
     }
 
-    fn machine(server: RemoteServer, instance: Option<u64>, note: Option<Note>) -> Entry {
+    fn machine(server: Server, instance: Option<u64>, note: Option<Note>) -> Entry {
         Entry {
             kind: Kind::Machine,
             title: server.name.clone(),
             detail: server.address.clone(),
-            server: Some(server),
+            server,
             instance,
             note,
             placed: false,
@@ -338,7 +335,7 @@ impl ServersView {
     }
 
     fn session(
-        server: &RemoteServer,
+        server: &Server,
         instance: Option<u64>,
         id: u64,
         title: String,
@@ -346,7 +343,7 @@ impl ServersView {
     ) -> Entry {
         Entry {
             kind: Kind::Session(id),
-            server: Some(server.clone()),
+            server: server.clone(),
             instance,
             title,
             detail: match tab {
@@ -364,7 +361,7 @@ impl ServersView {
     fn visible(&self, known: Vec<Machine>, cx: &App) -> Vec<Entry> {
         let query = self.search_input.read(cx).value().trim().to_string();
         let lower = query.to_lowercase();
-        let typed = RemoteServer::at(&query);
+        let typed = Server::at(&query);
         let mut entries = vec![];
         let mut is_known = false;
         for Machine { entry, sessions } in known {
@@ -388,7 +385,7 @@ impl ServersView {
                 kind: Kind::Typed,
                 title: format!("Connect to {query}"),
                 detail: "new session at the address typed above".into(),
-                server: Some(typed),
+                server: typed,
                 instance: None,
                 note: None,
                 placed: false,
@@ -405,7 +402,7 @@ impl ServersView {
             .or_else(|| {
                 entries
                     .iter()
-                    .position(|entry| entry.server.is_some() && entry.compatible)
+                    .position(|entry| !entry.server.is_local() && entry.compatible)
             })
             .or(if entries.is_empty() { None } else { Some(0) })
     }
@@ -483,8 +480,8 @@ impl ServersView {
 
     fn render_row(&self, entry: &Entry, selected: bool, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let icon = match (entry.kind, &entry.server) {
-            (Kind::Machine, Some(_)) => Icon::new(IconName::Globe),
+        let icon = match (entry.kind, entry.server.is_local()) {
+            (Kind::Machine, false) => Icon::new(IconName::Globe),
             (Kind::Typed, _) => Icon::new(IconName::ArrowRight),
             _ => Icon::new(PyonjiAsset::Terminal),
         };
