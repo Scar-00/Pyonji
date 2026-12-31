@@ -1062,6 +1062,9 @@ pub struct GlyphChunk<'a> {
     vertices: &'a [Vertex],
     pending: &'a [Pending<'a>],
     screen_size: [f32; 2],
+    /// Runs that needed no shaping, for the profiler.
+    #[cfg_attr(not(feature = "profiling"), expect(dead_code))]
+    cache_hits: usize,
 }
 
 /// A read-only view of a [`TerminalRenderer`]'s faces and caches; see
@@ -1255,6 +1258,7 @@ impl<'b> RowBuilder<'_, 'b> {
             vertices: self.vertices.into_bump_slice(),
             pending: self.pending.into_bump_slice(),
             screen_size: self.screen_size,
+            cache_hits: self.cache_hits,
         }
     }
 }

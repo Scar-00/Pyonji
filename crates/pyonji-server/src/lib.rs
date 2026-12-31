@@ -4,7 +4,7 @@
 mod outbox;
 mod pty;
 mod replies;
-mod snapshot;
+pub mod view;
 mod state;
 
 use std::{

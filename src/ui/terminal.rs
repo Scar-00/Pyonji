@@ -324,7 +324,7 @@ impl Terminal {
                 stamp.record_since("input.key_to_frame");
             }
             pane_data.push(RendererPane {
-                screen: session.vt.screen(),
+                screen: &session.screen,
                 geometry,
                 is_active: Some(session_id) == active,
                 selection: session.selection.as_ref(),
@@ -372,7 +372,7 @@ impl Terminal {
             .tab_layouts(self.rows, self.cols)
             .into_iter()
             .find(|(session_id, _)| *session_id == active_session)?;
-        let (row, col) = session.vt.screen().cursor_position();
+        let (row, col) = session.screen.status.cursor;
 
         Some(ImePreedit {
             text,

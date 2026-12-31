@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
     num::NonZeroU16,
     ops::Range,
@@ -10,7 +10,7 @@ use std::{
 };
 
 use pyonji_protocol::{
-    ClientMessage, Layout, Program, SCROLLBACK, ServerMessage, SessionInfo, TerminalColors,
+    ClientMessage, Layout, Program, Screen, ServerMessage, SessionInfo, TerminalColors,
     transport::{Writer, encode},
 };
 
@@ -18,16 +18,21 @@ use crate::{
     outbox::{Frame, Next, Outbox},
     pty::{Pty, Spec},
     replies::Replies,
-    snapshot::{Tail, snapshot},
+    view,
 };
 
 /// Session ids handed to a client at a time.
 const IDS: u64 = 64;
+/// Lines of history kept per session.
+const SCROLLBACK: usize = 2000;
 
 struct Session {
     pty: Pty,
     vt: vt100::Parser<Replies>,
-    tail: Tail,
+    /// Where the screen begins, counting every line there ever was.
+    top: u64,
+    /// Raised by anything that may give a line other text.
+    revision: u64,
     title: String,
     name: Option<String>,
 }
@@ -38,6 +43,8 @@ struct Client {
     /// The newest revision of the layout this client didn't make itself.
     /// Changes based on an older one would undo someone else's.
     foreign_revision: u64,
+    /// The line at the top of its view of each session it has scrolled back.
+    scrolled: BTreeMap<u64, u64>,
 }
 
 #[derive(Default)]
@@ -78,12 +85,73 @@ impl Session {
             cols: cols.get(),
             title: self.title.clone(),
             name: self.name.clone(),
-            snapshot: snapshot(screen, self.tail.bytes()),
         }
+    }
+
+    /// Something was printed. Tells whether the history started over, which
+    /// a reset does without saying so.
+    fn advance(&mut self) -> bool {
+        self.revision += 1;
+        let before = self.top;
+        let screen = self.vt.screen();
+        // Without a history of its own the alternate screen moves nothing.
+        if !screen.alternate_screen() {
+            self.top = self.vt.callbacks().forgotten + screen.scrollback_len() as u64;
+        }
+        self.top < before
     }
 }
 
 impl State {
+    fn scroll_all_to_end(&mut self, session: u64) {
+        for client in self.clients.values_mut() {
+            client.scrolled.remove(&session);
+        }
+    }
+
+    fn redraw(&self, session: u64) {
+        for client in self.clients.values() {
+            client.outbox.redraw(session);
+        }
+    }
+
+    /// A session as a client sees it now.
+    fn capture(&mut self, client: u64, id: u64) -> Option<Screen> {
+        let session = self.sessions.get_mut(&id)?;
+        let scrolled = &mut self.clients.get_mut(&client)?.scrolled;
+        let back = scrolled.get(&id).map_or(0, |line| session.top - line);
+        Some(view::capture(
+            session.vt.screen_mut(),
+            back as usize,
+            session.revision,
+        ))
+    }
+
+    fn scroll(&mut self, client: u64, id: u64, lines: i32) {
+        let (Some(session), Some(client)) =
+            (self.sessions.get(&id), self.clients.get_mut(&client))
+        else {
+            return;
+        };
+        let screen = session.vt.screen();
+        if screen.alternate_screen() {
+            return;
+        }
+        // What it had scrolled to may have been forgotten since.
+        let history = screen.scrollback_len() as u64;
+        let back = client.scrolled.get(&id).map_or(0, |line| session.top - line);
+        let back = back
+            .min(history)
+            .saturating_add_signed(lines.into())
+            .min(history);
+        if back == 0 {
+            client.scrolled.remove(&id);
+        } else {
+            client.scrolled.insert(id, session.top - back);
+        }
+        client.outbox.redraw(id);
+    }
+
     pub fn in_use(&self) -> bool {
         !self.clients.is_empty() || !self.sessions.is_empty()
     }
@@ -143,6 +211,7 @@ impl State {
     #[must_use]
     fn close(&mut self, id: u64, error: Option<String>) -> Option<Session> {
         let session = self.sessions.remove(&id);
+        self.scroll_all_to_end(id);
         if session.is_some() || error.is_some() {
             // Clients take it out of their own layout the same way.
             self.layout.retain(|other| other != id);
@@ -195,6 +264,7 @@ impl Shared {
                 outbox: outbox.clone(),
                 ids: BTreeSet::new(),
                 foreign_revision: revision,
+                scrolled: BTreeMap::new(),
             },
         );
         let ids = state.reserve_ids(id);
@@ -210,37 +280,44 @@ impl Shared {
             ids,
             notice: state.notice.clone(),
         })));
+        for session in state.sessions.keys() {
+            outbox.redraw(*session);
+        }
         drop(state);
 
         let shared = self.clone();
         thread::spawn(move || {
-            shared.send_to(&outbox, writer);
+            _ = shared.send_to(id, &outbox, writer);
             // Wakes the thread reading from the client, which tidies up.
             closer.close();
         });
         Ok(id)
     }
 
-    fn send_to(&self, outbox: &Outbox, mut writer: Writer) {
+    fn send_to(&self, client: u64, outbox: &Outbox, mut writer: Writer) -> io::Result<()> {
+        // What the client shows, once it has drawn all it was sent.
+        let mut shown = HashMap::<u64, Screen>::new();
         loop {
             match outbox.next() {
-                Next::Send(frame) => {
-                    if writer.write_frame(&frame).is_err() {
-                        return;
-                    }
-                }
-                Next::Resync(sessions) => {
+                Next::Send(frame) => writer.write_frame(&frame)?,
+                Next::Draw(sessions) => {
                     for id in sessions {
-                        // Nothing may be printed between taking the snapshot
-                        // and queueing it.
-                        let state = self.lock();
-                        let snapshot = state.sessions.get(&id).map(|session| {
-                            Arc::new(encode(&ServerMessage::Resync(session.info(id))))
-                        });
-                        outbox.resync(id, snapshot);
+                        // Only looking happens under the lock, so programs
+                        // don't wait while it is compared and sent.
+                        let screen = self.lock().capture(client, id);
+                        let Some(screen) = screen else {
+                            shown.remove(&id);
+                            continue;
+                        };
+                        if let Some(update) = screen.diff(shown.get(&id)) {
+                            let frame = encode(&ServerMessage::Draw { id, update });
+                            outbox.sent_drawing(frame.len());
+                            writer.write_frame(&frame)?;
+                            shown.insert(id, screen);
+                        }
                     }
                 }
-                Next::Closed => return,
+                Next::Closed => return Ok(()),
             }
         }
     }
@@ -289,9 +366,40 @@ impl Shared {
                     return;
                 }
                 session.vt.screen_mut().set_size(rows, cols);
-                let (rows, cols) = (rows.get(), cols.get());
-                session.pty.resize(rows, cols);
-                state.broadcast(&ServerMessage::Resized { id, rows, cols }, None);
+                session.pty.resize(rows.get(), cols.get());
+                // Lines may have been wrapped anew, so none is where it was.
+                session.advance();
+                state.scroll_all_to_end(id);
+                state.redraw(id);
+            }
+            ClientMessage::Scroll { id, lines } => state.scroll(client, id, lines),
+            ClientMessage::ScrollToEnd { id } => {
+                if let Some(client) = state.clients.get_mut(&client)
+                    && client.scrolled.remove(&id).is_some()
+                {
+                    client.outbox.redraw(id);
+                }
+            }
+            ClientMessage::Copy {
+                id,
+                revision,
+                start,
+                end,
+            } => {
+                if let (Some(session), Some(client)) =
+                    (state.sessions.get(&id), state.clients.get(&client))
+                    && session.revision == revision
+                {
+                    let text = view::text(session.vt.screen().clone(), start, end);
+                    client
+                        .outbox
+                        .push(Arc::new(encode(&ServerMessage::Copied { text })));
+                }
+            }
+            ClientMessage::Drawn => {
+                if let Some(client) = state.clients.get(&client) {
+                    client.outbox.drawn();
+                }
             }
             ClientMessage::Rename { id, name } => {
                 if let Some(session) = state.sessions.get_mut(&id) {
@@ -361,7 +469,8 @@ impl Shared {
         let session = Session {
             vt: vt100::Parser::new_with_callbacks(rows, cols, SCROLLBACK, replies),
             pty,
-            tail: Tail::default(),
+            top: 0,
+            revision: 0,
             title: match program {
                 Program::Shell(_) => "cmd".into(),
                 Program::Ssh { .. } => "ssh".into(),
@@ -371,6 +480,7 @@ impl Shared {
         let info = session.info(id);
         state.sessions.insert(id, session);
         state.broadcast(&ServerMessage::Created(info), Some(client));
+        state.redraw(id);
     }
 
     fn lock_and_close(&self, id: u64) -> Option<Session> {
@@ -387,19 +497,16 @@ impl Shared {
             session.vt.callbacks_mut().colors = colors;
         }
         session.vt.process(data);
-        session.tail.advance(data);
+        let restarted = session.advance();
         let title = session.vt.callbacks_mut().title.take();
         let title = title.filter(|title| *title != session.title);
         if let Some(title) = &title {
             session.title.clone_from(title);
         }
-        let frame: Frame = Arc::new(encode(&ServerMessage::Output {
-            id,
-            data: data.to_vec(),
-        }));
-        for client in state.clients.values() {
-            client.outbox.push_output(id, frame.clone());
+        if restarted {
+            state.scroll_all_to_end(id);
         }
+        state.redraw(id);
         if let Some(title) = title {
             state.broadcast(&ServerMessage::Title { id, title }, None);
         }

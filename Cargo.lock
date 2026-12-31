@@ -5878,7 +5878,6 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "snow",
- "vt100",
 ]
 
 [[package]]

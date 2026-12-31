@@ -1,11 +1,15 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{Arc, Condvar, Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
 };
 
-/// Output queued for a client past this is dropped, and the sessions it came
-/// from sent anew once the client has caught up.
-const MAX_QUEUED: usize = 4 << 20;
+/// The time between two rounds of drawing. A change after a quiet moment is
+/// sent at once; only what follows sooner than this waits.
+const FRAME: Duration = Duration::from_millis(8);
+/// Bytes of drawing a client may have yet to deal with before it is sent no
+/// more. Enough to fill a slow link, too little to lag far behind on it.
+const MAX_UNSEEN: usize = 128 << 10;
 
 pub type Frame = Arc<Vec<u8>>;
 
@@ -18,42 +22,46 @@ pub struct Outbox {
 
 #[derive(Default)]
 struct Queue {
-    frames: VecDeque<(Option<u64>, Frame)>,
-    /// Bytes of queued output; everything else is small and never dropped.
-    output: usize,
-    behind: BTreeSet<u64>,
+    frames: VecDeque<Frame>,
+    /// Sessions whose screens changed. How they look is only worked out
+    /// once the client can be sent it, so nothing piles up.
+    stale: BTreeSet<u64>,
+    /// The sizes of the updates the client has yet to say it has drawn.
+    unseen: VecDeque<usize>,
+    drawn_at: Option<Instant>,
     closed: bool,
 }
 
 pub enum Next {
     Send(Frame),
-    /// Everything else is sent; these sessions need a new snapshot.
-    Resync(BTreeSet<u64>),
+    /// Everything else is sent; these sessions need drawing.
+    Draw(BTreeSet<u64>),
     Closed,
 }
 
 impl Outbox {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn push(&self, frame: Frame) {
-        self.lock().frames.push_back((None, frame));
+        self.lock().frames.push_back(frame);
         self.changed.notify_one();
     }
 
-    pub fn push_output(&self, session: u64, frame: Frame) {
-        let mut queue = self.lock();
-        if queue.behind.contains(&session) {
-            return;
+    /// `session` no longer looks as it was last drawn.
+    pub fn redraw(&self, session: u64) {
+        if self.lock().stale.insert(session) {
+            self.changed.notify_one();
         }
-        if queue.output + frame.len() > MAX_QUEUED {
-            queue.behind.insert(session);
-            queue.drop_output(session);
-        } else {
-            queue.output += frame.len();
-            queue.frames.push_back((Some(session), frame));
-        }
+    }
+
+    pub fn sent_drawing(&self, bytes: usize) {
+        self.lock().unseen.push_back(bytes);
+    }
+
+    pub fn drawn(&self) {
+        self.lock().unseen.pop_front();
         self.changed.notify_one();
     }
 
@@ -69,44 +77,28 @@ impl Outbox {
             if queue.closed {
                 return Next::Closed;
             }
-            if let Some((session, frame)) = queue.frames.pop_front() {
-                if session.is_some() {
-                    queue.output -= frame.len();
-                }
+            if let Some(frame) = queue.frames.pop_front() {
                 return Next::Send(frame);
             }
-            if !queue.behind.is_empty() {
-                return Next::Resync(queue.behind.clone());
+            let ready = !queue.stale.is_empty() && queue.unseen.iter().sum::<usize>() < MAX_UNSEEN;
+            let wait = queue
+                .drawn_at
+                .map_or(Duration::ZERO, |at| FRAME.saturating_sub(at.elapsed()));
+            if ready && wait.is_zero() {
+                queue.drawn_at = Some(Instant::now());
+                return Next::Draw(std::mem::take(&mut queue.stale));
             }
-            queue = self
-                .changed
-                .wait(queue)
-                .unwrap_or_else(PoisonError::into_inner);
+            queue = if ready {
+                self.changed
+                    .wait_timeout(queue, wait)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            } else {
+                self.changed
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner)
+            };
         }
-    }
-
-    /// `snapshot` holds everything `session` has printed so far; output
-    /// pushed from now on follows it.
-    pub fn resync(&self, session: u64, snapshot: Option<Frame>) {
-        let mut queue = self.lock();
-        queue.behind.remove(&session);
-        if let Some(snapshot) = snapshot {
-            queue.frames.push_back((None, snapshot));
-        }
-    }
-}
-
-impl Queue {
-    fn drop_output(&mut self, session: u64) {
-        let mut dropped = 0;
-        self.frames.retain(|(from, frame)| {
-            let keep = *from != Some(session);
-            if !keep {
-                dropped += frame.len();
-            }
-            keep
-        });
-        self.output -= dropped;
     }
 }
 
@@ -115,23 +107,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_client_that_falls_behind_is_sent_a_snapshot_instead() {
+    fn changes_are_merged_and_wait_for_a_client_that_is_behind() {
         let outbox = Outbox::default();
-        let half = Arc::new(vec![0; MAX_QUEUED / 2]);
-        outbox.push_output(1, half.clone());
-        outbox.push(Arc::new(b"kept".to_vec()));
-        outbox.push_output(1, half.clone());
-        outbox.push_output(1, half.clone());
-        outbox.push_output(1, half.clone());
-        assert!(matches!(outbox.next(), Next::Send(frame) if *frame == b"kept"));
-        let Next::Resync(behind) = outbox.next() else {
-            panic!("expected a resync");
-        };
-        assert_eq!(behind, BTreeSet::from([1]));
-        outbox.resync(1, Some(Arc::new(b"snapshot".to_vec())));
-        outbox.push_output(1, Arc::new(b"later".to_vec()));
-        assert!(matches!(outbox.next(), Next::Send(frame) if *frame == b"snapshot"));
-        assert!(matches!(outbox.next(), Next::Send(frame) if *frame == b"later"));
+        outbox.redraw(1);
+        outbox.redraw(2);
+        outbox.redraw(1);
+        outbox.push(Arc::new(b"first".to_vec()));
+        assert!(matches!(outbox.next(), Next::Send(frame) if *frame == b"first"));
+        assert!(matches!(outbox.next(), Next::Draw(stale) if stale == BTreeSet::from([1, 2])));
+
+        outbox.sent_drawing(MAX_UNSEEN);
+        outbox.redraw(1);
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| outbox.next());
+            std::thread::sleep(FRAME * 5);
+            assert!(!next.is_finished(), "drew for a client that is behind");
+            outbox.drawn();
+            assert!(matches!(next.join().unwrap(), Next::Draw(stale) if stale == BTreeSet::from([1])));
+        });
         outbox.close();
         assert!(matches!(outbox.next(), Next::Closed));
     }

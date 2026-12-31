@@ -102,6 +102,11 @@ The app is a client. The sessions belong to a server, which the app starts in
 the background when none is running and which carries on when the app closes.
 It exits by itself once the last session has ended and no app is connected.
 
+The server does the terminal emulation and keeps the history. An app holds
+only the cells it shows and is sent what changes about them, at most 125 times
+a second, so output nobody could follow is never sent. Scrolling back and
+copying ask the server.
+
 Several windows, on one machine or many, can show the same sessions at once.
 They share tabs and splits, but each has its own tab in front. A session takes
 the size of the window that last used it.

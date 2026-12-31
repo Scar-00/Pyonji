@@ -20,8 +20,7 @@ use pyonji_protocol::{
 
 use crate::profiling::Stamp;
 
-/// Messages read but not yet handled. Once full the server is left waiting,
-/// and skips ahead rather than queue without end.
+/// Messages read but not yet handled. Once full the server is left waiting.
 const MAX_PENDING: usize = 256;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a server started for this app gets to answer.
@@ -333,9 +332,8 @@ impl SessionInput {
         self.wanted = (rows, cols);
     }
 
-    /// Bring the session to the wanted size. The server confirms at the
-    /// point in the output where it happens; only then does the copy here
-    /// change size.
+    /// Bring the session to the wanted size. What is shown changes size only
+    /// once the server sends it so.
     pub fn claim(&self) {
         if self.wanted != self.size {
             let (rows, cols) = self.wanted;

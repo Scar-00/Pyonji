@@ -1,9 +1,8 @@
 use anyhow::{Context as _, Result};
 use mlua::prelude::*;
-use pyonji_protocol::{ClientMessage, Program, SCROLLBACK, SessionInfo};
+use pyonji_protocol::{ClientMessage, Program, Screen, SessionInfo, Update};
 use std::{
     collections::{HashMap, VecDeque},
-    num::NonZero,
     ops::Range,
     path::Path,
 };
@@ -46,15 +45,7 @@ impl IntoLua for SessionId {
 /// With fewer ids than this left, more are asked for.
 const MIN_IDS: usize = 16;
 
-fn parser(rows: u16, cols: u16) -> vt100::Parser {
-    vt100::Parser::new(nonzero(rows), nonzero(cols), SCROLLBACK)
-}
-
-fn nonzero(size: u16) -> NonZero<u16> {
-    NonZero::new(size).unwrap_or(NonZero::<u16>::MIN)
-}
-
-/// Copies of the server's sessions, kept up to date by what it sends.
+/// The server's sessions, as far as this client shows them.
 #[derive(Default)]
 pub struct SessionManager {
     sessions: HashMap<SessionId, TerminalSession>,
@@ -71,7 +62,7 @@ impl SessionManager {
         self.outgoing = Some(outgoing);
         self.ids = ids.collect();
         for info in sessions {
-            self.restore(info);
+            self.add(info);
         }
     }
 
@@ -99,31 +90,16 @@ impl SessionManager {
         ids
     }
 
-    /// Take over a session as the server describes it.
-    pub fn restore(&mut self, info: SessionInfo) {
+    /// Take over a session the server has. What it shows follows.
+    pub fn add(&mut self, info: SessionInfo) {
         let Some(outgoing) = &self.outgoing else {
             return;
         };
-        profile_scope!("vt.restore");
-        let mut vt = parser(info.rows, info.cols);
-        vt.process(&info.snapshot);
-        let id = SessionId(info.id);
-        let size = (info.rows, info.cols);
-        match self.sessions.get_mut(&id) {
-            Some(session) => {
-                session.vt = vt;
-                session.selection = None;
-                session.input.resized(info.rows, info.cols);
-            }
-            None => {
-                let input = SessionInput::new(info.id, outgoing.clone(), size);
-                self.sessions.insert(id, TerminalSession::new(input, vt, info.title.clone()));
-            }
-        }
-        if let Some(session) = self.sessions.get_mut(&id) {
-            session.set_title(info.title);
-            session.set_name(info.name);
-        }
+        let input = SessionInput::new(info.id, outgoing.clone(), (info.rows, info.cols));
+        let screen = Screen::blank(info.rows, info.cols);
+        let mut session = TerminalSession::new(input, screen, info.title);
+        session.set_name(info.name);
+        self.sessions.insert(SessionId(info.id), session);
     }
 
     /// Usable at once; should the program fail to start, the server closes
@@ -157,7 +133,7 @@ impl SessionManager {
             env,
         });
         let input = SessionInput::new(id, outgoing, (rows, cols));
-        let session = TerminalSession::new(input, parser(rows, cols), title.into());
+        let session = TerminalSession::new(input, Screen::blank(rows, cols), title.into());
         self.sessions.insert(SessionId(id), session);
         Ok(SessionId(id))
     }
@@ -172,21 +148,28 @@ impl SessionManager {
         self.sessions.remove(&id);
     }
 
-    pub fn update_session(&mut self, id: SessionId, data: &[u8]) {
+    /// Bring what is shown of a session up to date. Tells whether its view
+    /// has scrolled.
+    pub fn draw(&mut self, id: SessionId, update: &Update) -> bool {
         let Some(session) = self.sessions.get_mut(&id) else {
-            return;
+            return false;
         };
-        // Grid coordinates stop referring to the selected text after output changes.
-        // Clearing prevents Copy from silently copying a different command result.
-        session.selection = None;
-        if let Some(stamp) = session.input.take_input_stamp() {
-            // First output after the user typed: the shell's echo.
-            stamp.record_since("input.key_to_pty_output");
-            session.input_stamp.set(Some(stamp));
+        let before = session.screen.status;
+        if update.status.revision != before.revision {
+            // Lines no longer refer to the selected text once something was
+            // printed. Clearing prevents Copy from silently copying a
+            // different command result.
+            session.selection = None;
+            if let Some(stamp) = session.input.take_input_stamp() {
+                // First output after the user typed: the shell's echo.
+                stamp.record_since("input.key_to_pty_output");
+                session.input_stamp.set(Some(stamp));
+            }
         }
-        profile_scope!("vt.process");
-        profile_count!("vt.process.bytes", data.len());
-        session.vt.process(data);
+        profile_scope!("screen.apply");
+        session.screen.apply(update);
+        session.input.resized(update.rows, update.cols);
+        update.status.scrollback != before.scrollback
     }
 
     pub fn send_text(&mut self, id: SessionId, text: &str) {
@@ -213,20 +196,6 @@ impl SessionManager {
                 session.input.claim();
             }
         }
-    }
-
-    /// The server resized a session.
-    pub fn session_resized(&mut self, id: SessionId, rows: u16, cols: u16) {
-        let Some(session) = self.sessions.get_mut(&id) else {
-            return;
-        };
-        profile_scope!("vt.resize");
-        session.selection = None;
-        session.input.resized(rows, cols);
-        session
-            .vt
-            .screen_mut()
-            .set_size(nonzero(rows), nonzero(cols));
     }
 
     pub fn is_empty(&self) -> bool {

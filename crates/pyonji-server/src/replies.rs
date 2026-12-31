@@ -1,5 +1,4 @@
-//! What the terminal answers programs that ask about it. Only the server
-//! answers; clients feed the same output to parsers that stay silent.
+//! What the terminal answers programs that ask about it.
 
 use std::path::Path;
 
@@ -18,6 +17,8 @@ pub struct Replies {
     pub colors: TerminalColors,
     /// The last title the program set, until someone takes it.
     pub title: Option<String>,
+    /// How many lines have dropped off the end of the history.
+    pub forgotten: u64,
 }
 
 impl Replies {
@@ -26,6 +27,7 @@ impl Replies {
             pty,
             colors,
             title: None,
+            forgotten: 0,
         }
     }
 
@@ -171,6 +173,11 @@ impl Replies {
 }
 
 impl Callbacks for Replies {
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        // The alternate screen has no history to drop from.
+        self.forgotten += u64::from(!alternate_screen);
+    }
+
     fn audible_bell(&mut self, _: &mut vt100::Screen) {}
 
     fn visual_bell(&mut self, _: &mut vt100::Screen) {}

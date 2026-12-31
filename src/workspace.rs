@@ -158,14 +158,21 @@ impl Pyonji {
 
     fn on_message(&mut self, message: ServerMessage, window: &mut Window, cx: &mut Context<Self>) {
         match message {
-            ServerMessage::Output { id, data } => {
+            ServerMessage::Draw { id, update } => {
                 profile_scope!("event.data.handle");
-                self.session_manager.update_session(SessionId(id), &data);
+                let id = SessionId(id);
+                let scrolled = self.session_manager.draw(id, &update);
+                self.session_manager.send(ClientMessage::Drawn);
+                if scrolled && self.selection_drag == Some(id) {
+                    // Other text is under the pointer now.
+                    self.extend_selection(window.mouse_position(), cx);
+                }
                 profile_count!("event.data.notify");
             }
-            ServerMessage::Resized { id, rows, cols } => {
-                self.session_manager
-                    .session_resized(SessionId(id), rows, cols);
+            ServerMessage::Copied { text } => {
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
             }
             ServerMessage::Title { id, title } => {
                 if let Some(session) = self.session_manager.session_mut(SessionId(id)) {
@@ -180,9 +187,8 @@ impl Pyonji {
             ServerMessage::Created(info) => {
                 // Detached until the layout that places it arrives.
                 self.detached_sessions.push(SessionId(info.id));
-                self.session_manager.restore(info);
+                self.session_manager.add(info);
             }
-            ServerMessage::Resync(info) => self.session_manager.restore(info),
             ServerMessage::Closed { id, error } => self.on_closed(SessionId(id), error, window, cx),
             ServerMessage::Layout { revision, layout } => {
                 self.workspace.revision = revision;

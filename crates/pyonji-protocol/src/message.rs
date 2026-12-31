@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Layout, TerminalColors};
+use crate::{Layout, TerminalColors, Update};
 
 /// What a new session runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,8 +37,24 @@ pub enum ClientMessage {
         data: Vec<u8>,
     },
     /// The size this client has room for. It takes effect at once, since
-    /// resizing is something a person does; see [`ServerMessage::Resized`].
+    /// resizing is something a person does.
     Resize { id: u64, rows: u16, cols: u16 },
+    /// Scroll this client's view of a session back by some lines, or
+    /// forward if negative. The view then stays with that text.
+    Scroll { id: u64, lines: i32 },
+    /// Follow the session's output again.
+    ScrollToEnd { id: u64 },
+    /// Ask for the text from `start` through `end`, answered with
+    /// [`ServerMessage::Copied`] unless `revision` is no longer current.
+    Copy {
+        id: u64,
+        revision: u64,
+        start: Spot,
+        end: Spot,
+    },
+    /// A [`ServerMessage::Draw`] has been dealt with. The server sends only
+    /// so many ahead of these.
+    Drawn,
     /// `None` goes back to the title the program sets.
     Rename { id: u64, name: Option<String> },
     Kill { id: u64 },
@@ -54,6 +70,16 @@ pub enum ClientMessage {
     Ping,
 }
 
+/// A cell of a session. Rows count from the top of the screen as it is when
+/// not scrolled back; those in the history are negative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Spot {
+    pub row: i64,
+    pub col: u16,
+}
+
+/// What there is to know about a session but its screen, which follows in a
+/// [`ServerMessage::Draw`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: u64,
@@ -61,10 +87,6 @@ pub struct SessionInfo {
     pub cols: u16,
     pub title: String,
     pub name: Option<String>,
-    /// Output that puts a fresh terminal of this size into the session's
-    /// state, scrollback included.
-    #[serde(with = "serde_bytes")]
-    pub snapshot: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,20 +103,14 @@ pub enum ServerMessage {
     },
     /// Another client started a session.
     Created(SessionInfo),
-    Output {
-        id: u64,
-        #[serde(with = "serde_bytes")]
-        data: Vec<u8>,
-    },
-    /// The session's size changed at this point in its output. Clients resize
-    /// their copy only on this, so every copy stays identical.
-    Resized { id: u64, rows: u16, cols: u16 },
+    /// What changed about a session's screen since the last one of these.
+    /// Output that comes faster than it can be shown is skipped over.
+    Draw { id: u64, update: Update },
+    Copied { text: String },
     Title { id: u64, title: String },
     Renamed { id: u64, name: Option<String> },
     /// The session ended, or could not start.
     Closed { id: u64, error: Option<String> },
-    /// The client fell behind and output was dropped; start over from here.
-    Resync(SessionInfo),
     Layout { revision: u64, layout: Layout },
     Ids(Range<u64>),
     Pong,

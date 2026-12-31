@@ -7,8 +7,8 @@
 //! ```
 //!
 //! Each benchmark feeds deterministic, synthetic terminal output through the
-//! same code the app runs (vt100 parsing, the cursor-style scan, the wgpu
-//! renderer on an offscreen texture), prints its own summary, and then dumps
+//! same code the app and its server run (vt100 parsing, screen updates, the
+//! wgpu renderer on an offscreen texture), prints its own summary, and then dumps
 //! the profiler table the probes gathered, which breaks frames down further.
 
 use std::{
@@ -21,6 +21,8 @@ use std::{
 };
 
 use futures::executor::block_on;
+use pyonji_protocol::{Screen, transport::encode};
+use pyonji_server::view::capture;
 use wgpu::{
     Device, DeviceDescriptor, Extent3d, Instance, InstanceDescriptor, PollType, PowerPreference,
     Queue, RequestAdapterOptions, TextureDescriptor, TextureDimension, TextureFormat,
@@ -30,7 +32,7 @@ use wgpu::{
 use crate::{
     profiling,
     renderer::{Chrome, Pane, Renderer, TerminalColors, resolve_family},
-    terminal::{CursorState, PaneGeometry, Selection, cursor_style_in},
+    terminal::{PaneGeometry, Selection},
 };
 
 /// Counts heap allocations on every thread, so benchmarks can report how
@@ -289,77 +291,52 @@ fn dump_profile(title: &str) {
     }
 }
 
-/// vt100 throughput per workload, against the cursor-style scan that
-/// `SessionManager::update_session` runs on every chunk before it.
+/// What it costs the server to parse output and to work out an update, and
+/// the client to apply one, with an update after every chunk.
 #[test]
 #[ignore = "benchmark: run with --ignored --features profiling"]
-fn bench_vt_process() {
-    let _ = profiling::take_window();
+fn bench_updates() {
     println!(
-        "\n{:<12} {:>9} {:>12} {:>12} {:>12} {:>9}",
-        "workload", "MB", "vt MB/s", "scan MB/s", "both MB/s", "scan %"
+        "\n{:<12} {:>9} {:>10} {:>12} {:>12} {:>12} {:>12}",
+        "workload", "MB", "vt MB/s", "capture", "diff", "apply", "bytes"
     );
     for workload in workloads() {
-        let chunks: Vec<&[u8]> = workload.bytes.chunks(CHUNK).collect();
         let len = workload.bytes.len();
-
         let mut vt = parser(50, 200);
-        let start = Instant::now();
-        for chunk in &chunks {
+        let mut sent = Screen::blank(50, 200);
+        let mut shown = sent.clone();
+        let [mut parsing, mut capturing, mut diffing, mut applying] = [Duration::ZERO; 4];
+        let mut bytes = 0;
+        let mut updates = 0;
+        for (revision, chunk) in workload.bytes.chunks(CHUNK).enumerate() {
+            let start = Instant::now();
             vt.process(chunk);
-        }
-        let vt_time = start.elapsed();
-        black_box(vt.screen().cursor_position());
-
-        let start = Instant::now();
-        let mut style = None;
-        for chunk in &chunks {
-            if let Some(s) = cursor_style_in(chunk) {
-                style = Some(s);
+            parsing += start.elapsed();
+            let start = Instant::now();
+            let now = capture(vt.screen_mut(), 0, revision as u64);
+            capturing += start.elapsed();
+            let start = Instant::now();
+            let update = now.diff(Some(&sent));
+            diffing += start.elapsed();
+            if let Some(update) = update {
+                bytes += encode(&update).len();
+                let start = Instant::now();
+                shown.apply(&update);
+                applying += start.elapsed();
+                updates += 1;
             }
+            sent = now;
         }
-        let scan_time = start.elapsed();
-        black_box(matches!(style, Some(CursorState::Block)));
-
-        let both = vt_time + scan_time;
+        black_box(shown == sent);
         println!(
-            "{:<12} {:>9.1} {:>12.1} {:>12.1} {:>12.1} {:>8.0}%",
+            "{:<12} {:>9.1} {:>10.1} {:>12.2?} {:>12.2?} {:>12.2?} {:>12}",
             workload.name,
             len as f64 / (1024.0 * 1024.0),
-            mb_per_s(len, vt_time),
-            mb_per_s(len, scan_time),
-            mb_per_s(len, both),
-            scan_time.as_secs_f64() / both.as_secs_f64() * 100.0,
-        );
-    }
-}
-
-/// Copying a selection clones the whole screen, scrollback included.
-#[test]
-#[ignore = "benchmark: run with --ignored --features profiling"]
-fn bench_selection_text() {
-    let _ = profiling::take_window();
-    let workload = &workloads()[1];
-    let mut vt = parser(50, 200);
-    vt.process(&workload.bytes);
-    let screen = vt.screen();
-    let mut one_line = Selection::new(screen, 10, 0);
-    one_line.extend(screen, 10, 40);
-    let mut full = Selection::new(screen, 0, 0);
-    full.extend(screen, 49, 199);
-
-    for (name, selection) in [("one line", &one_line), ("full screen", &full)] {
-        let mut samples: Vec<Duration> = (0..50)
-            .map(|_| {
-                let start = Instant::now();
-                black_box(selection.text(screen));
-                start.elapsed()
-            })
-            .collect();
-        let s = stats(&mut samples);
-        println!(
-            "selection.text {name:<12} mean {:>10.2?} p50 {:>10.2?} p99 {:>10.2?}",
-            s.mean, s.p50, s.p99
+            mb_per_s(len, parsing),
+            capturing / updates,
+            diffing / updates,
+            applying / updates,
+            bytes / updates as usize,
         );
     }
 }
@@ -554,34 +531,32 @@ fn bench_render() {
             vec![PaneGeometry { x: 0, y: 0, cols: total_cols, rows: total_rows }]
         };
 
-        let parsers: Vec<vt100::Parser> = geometries
+        let screens: Vec<Screen> = geometries
             .iter()
             .map(|g| {
                 let mut vt = parser(g.rows.max(1), g.cols.max(1));
                 vt.process(&workloads[scenario.workload].bytes);
-                vt
+                capture(vt.screen_mut(), 0, 0)
             })
             .collect();
-        let selections: Vec<Option<Selection>> = parsers
+        let selections: Vec<Option<Selection>> = screens
             .iter()
             .zip(&geometries)
-            .map(|(vt, g)| {
+            .map(|(screen, g)| {
                 scenario.select_all.then(|| {
-                    let mut s = Selection::new(vt.screen(), 0, 0);
-                    s.extend(vt.screen(), g.rows - 1, g.cols - 1);
+                    let mut s = Selection::new(screen, 0, 0);
+                    s.extend(screen, g.rows - 1, g.cols - 1);
                     s
                 })
             })
             .collect();
-        let cursor = CursorState::Block;
-        let panes: Vec<Pane<'_>> = parsers
+        let panes: Vec<Pane<'_>> = screens
             .iter()
             .zip(&geometries)
             .zip(&selections)
             .enumerate()
-            .map(|(i, ((vt, g), sel))| Pane {
-                screen: vt.screen(),
-                cursor_style: &cursor,
+            .map(|(i, ((screen, g), sel))| Pane {
+                screen,
                 geometry: *g,
                 is_active: i == 0,
                 selection: sel.as_ref(),
@@ -659,7 +634,6 @@ fn bench_render_scrolling() {
     let format = TextureFormat::Bgra8Unorm;
     let view = render_target(&device, size, format);
     let workloads = workloads();
-    let cursor = CursorState::Block;
 
     println!(
         "\n{:<24} {:>9} {:>10} {:>10} {:>10} {:>10} {:>8}",
@@ -688,10 +662,10 @@ fn bench_render_scrolling() {
         let geometry = PaneGeometry { x: 0, y: 0, cols, rows };
         let mut vt = parser(rows, cols);
         let mut lines = workloads[workload].bytes.split_inclusive(|&b| b == b'\n');
-        let mut render = |vt: &vt100::Parser| {
+        let mut render = |vt: &mut vt100::Parser| {
+            let screen = capture(vt.screen_mut(), 0, 0);
             let pane = Pane {
-                screen: vt.screen(),
-                cursor_style: &cursor,
+                screen: &screen,
                 geometry,
                 is_active: true,
                 selection: None,
@@ -704,7 +678,7 @@ fn bench_render_scrolling() {
         for line in lines.by_ref().take(usize::from(rows)) {
             vt.process(line);
         }
-        render(&vt);
+        render(&mut vt);
         let _ = device.poll(PollType::wait_indefinitely());
         let _ = profiling::take_window();
 
@@ -716,7 +690,7 @@ fn bench_render_scrolling() {
             }
             let before = allocations();
             let start = Instant::now();
-            render(&vt);
+            render(&mut vt);
             cpu.push(start.elapsed());
             allocs += allocations() - before;
             let _ = device.poll(PollType::wait_indefinitely());

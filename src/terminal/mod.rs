@@ -2,7 +2,7 @@ pub mod manager;
 mod selection;
 use crate::profiling::Stamp;
 use crate::client::SessionInput;
-use pyonji_protocol::{ClientMessage, PaneLayout, TabLayout};
+use pyonji_protocol::{ClientMessage, MouseMode, PaneLayout, Screen, TabLayout};
 use gpui::{KeyDownEvent, Modifiers, MouseButton};
 pub use manager::*;
 pub use selection::Selection;
@@ -671,7 +671,10 @@ fn ratio_from_first_size(first_size: u16, total: u16) -> u16 {
 
 pub struct TerminalSession {
     pub input: SessionInput,
-    pub vt: vt100::Parser,
+    /// The cells on show and nothing more: the server has the terminal.
+    pub screen: Screen,
+    /// Scrolled back, or about to be.
+    scrolled: bool,
     title: String,
     custom_title: Option<String>,
     pub mouse_pressed_button: Option<MouseButton>,
@@ -708,10 +711,11 @@ fn csi_modifier(mods: &Modifiers) -> Option<u8> {
 }
 
 impl TerminalSession {
-    pub fn new(input: SessionInput, vt: vt100::Parser, title: String) -> Self {
+    pub fn new(input: SessionInput, screen: Screen, title: String) -> Self {
         Self {
             input,
-            vt,
+            screen,
+            scrolled: false,
             title,
             custom_title: None,
             mouse_pressed_button: None,
@@ -722,32 +726,40 @@ impl TerminalSession {
     }
 
     pub fn uses_local_scrollback(&self) -> bool {
-        let screen = self.vt.screen();
-        !screen.alternate_screen() && screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None
+        let status = &self.screen.status;
+        !status.alternate_screen && status.mouse_mode == MouseMode::None
     }
 
-    pub fn reset_scrollback(&mut self) -> bool {
-        let screen = self.vt.screen();
-        if screen.scrollback() == 0 {
-            return false;
+    /// Go back to following the output. The view moves once the server says.
+    pub fn reset_scrollback(&mut self) {
+        if std::mem::take(&mut self.scrolled) {
+            self.input.send(ClientMessage::ScrollToEnd {
+                id: self.input.id(),
+            });
         }
-        self.vt.screen_mut().set_scrollback(0);
-        true
     }
 
-    pub fn scroll_scrollback(&mut self, delta_lines: i32) -> bool {
-        if !self.uses_local_scrollback() || delta_lines == 0 {
-            return false;
+    pub fn scroll_scrollback(&mut self, lines: i32) {
+        if self.uses_local_scrollback() && lines != 0 {
+            self.scrolled = true;
+            self.input.send(ClientMessage::Scroll {
+                id: self.input.id(),
+                lines,
+            });
         }
+    }
 
-        let current = self.vt.screen().scrollback();
-        let next = if delta_lines.is_positive() {
-            current.saturating_add(delta_lines as usize)
-        } else {
-            current.saturating_sub(delta_lines.unsigned_abs() as usize)
-        };
-        self.vt.screen_mut().set_scrollback(next);
-        self.vt.screen().scrollback() != current
+    /// Ask for the selected text, if there is any.
+    pub fn copy_selection(&self) {
+        if let Some(selection) = &self.selection {
+            let (start, end) = selection.range();
+            self.input.send(ClientMessage::Copy {
+                id: self.input.id(),
+                revision: self.screen.status.revision,
+                start,
+                end,
+            });
+        }
     }
 
     /// Translate a GPUI key-down into pty bytes for the active session.
@@ -784,7 +796,7 @@ impl TerminalSession {
         }
 
         let csi = csi_modifier(mods);
-        let app_cursor = self.vt.screen().application_cursor();
+        let app_cursor = self.screen.status.application_cursor;
         match key {
             "escape" => {
                 self.input.add_bytes([0x1b]);
@@ -933,8 +945,8 @@ impl TerminalSession {
     }
 
     pub fn handle_mouse_down(&mut self, button: MouseButton, mods: &Modifiers, col: u16, row: u16) {
-        let mode = self.vt.screen().mouse_protocol_mode();
-        if mode == vt100::MouseProtocolMode::None {
+        let mode = self.screen.status.mouse_mode;
+        if mode == MouseMode::None {
             self.mouse_pressed_button = None;
             return;
         }
@@ -944,8 +956,8 @@ impl TerminalSession {
     }
 
     pub fn handle_mouse_up(&mut self, button: MouseButton, mods: &Modifiers, col: u16, row: u16) {
-        let mode = self.vt.screen().mouse_protocol_mode();
-        if mode == vt100::MouseProtocolMode::None {
+        let mode = self.screen.status.mouse_mode;
+        if mode == MouseMode::None {
             self.mouse_pressed_button = None;
             return;
         }
@@ -955,8 +967,8 @@ impl TerminalSession {
     }
 
     pub fn handle_mouse_move(&mut self, mods: &Modifiers, col: u16, row: u16) {
-        let mode = self.vt.screen().mouse_protocol_mode();
-        if mode == vt100::MouseProtocolMode::None {
+        let mode = self.screen.status.mouse_mode;
+        if mode == MouseMode::None {
             return;
         }
 
@@ -965,13 +977,13 @@ impl TerminalSession {
         }
 
         let button = match mode {
-            vt100::MouseProtocolMode::ButtonMotion => {
+            MouseMode::ButtonMotion => {
                 let Some(button) = self.mouse_pressed_button else {
                     return;
                 };
                 Some(button)
             }
-            vt100::MouseProtocolMode::AnyMotion => self.mouse_pressed_button,
+            MouseMode::AnyMotion => self.mouse_pressed_button,
             _ => return,
         };
 
@@ -980,8 +992,8 @@ impl TerminalSession {
     }
 
     pub fn handle_mouse_wheel(&mut self, lines: f32, mods: &Modifiers, col: u16, row: u16) {
-        let mode = self.vt.screen().mouse_protocol_mode();
-        if mode == vt100::MouseProtocolMode::None || lines == 0.0 {
+        let mode = self.screen.status.mouse_mode;
+        if mode == MouseMode::None || lines == 0.0 {
             return;
         }
 
@@ -1029,15 +1041,15 @@ impl TerminalSession {
         col: u16,
         row: u16,
     ) {
-        let mode = self.vt.screen().mouse_protocol_mode();
+        let mode = self.screen.status.mouse_mode;
         match action {
-            MouseAction::Press if mode == vt100::MouseProtocolMode::None => return,
+            MouseAction::Press if mode == MouseMode::None => return,
             MouseAction::Release
                 if !matches!(
                     mode,
-                    vt100::MouseProtocolMode::PressRelease
-                        | vt100::MouseProtocolMode::ButtonMotion
-                        | vt100::MouseProtocolMode::AnyMotion
+                    MouseMode::PressRelease
+                        | MouseMode::ButtonMotion
+                        | MouseMode::AnyMotion
                 ) =>
             {
                 return;
@@ -1045,7 +1057,7 @@ impl TerminalSession {
             MouseAction::Motion
                 if !matches!(
                     mode,
-                    vt100::MouseProtocolMode::ButtonMotion | vt100::MouseProtocolMode::AnyMotion
+                    MouseMode::ButtonMotion | MouseMode::AnyMotion
                 ) =>
             {
                 return;
@@ -1086,26 +1098,22 @@ impl TerminalSession {
     }
 
     fn send_mouse_sequence(&mut self, code: u8, release: bool, col: u16, row: u16) {
-        let encoding = self.vt.screen().mouse_protocol_encoding();
-        match encoding {
-            vt100::MouseProtocolEncoding::Sgr => {
-                let terminator = if release { 'm' } else { 'M' };
-                let seq = format!("\x1b[<{code};{col};{row}{terminator}");
-                self.input.add_bytes(seq.as_bytes());
-            }
-            vt100::MouseProtocolEncoding::Default | vt100::MouseProtocolEncoding::Utf8 => {
-                let Some(cb) = code.checked_add(32) else {
-                    return;
-                };
-                let Some(cx) = u8::try_from(col).ok().and_then(|v| v.checked_add(32)) else {
-                    return;
-                };
-                let Some(cy) = u8::try_from(row).ok().and_then(|v| v.checked_add(32)) else {
-                    return;
-                };
-                self.input.add_bytes([0x1b, b'[', b'M', cb, cx, cy]);
-            }
+        if self.screen.status.mouse_sgr {
+            let terminator = if release { 'm' } else { 'M' };
+            let seq = format!("\x1b[<{code};{col};{row}{terminator}");
+            self.input.add_bytes(seq.as_bytes());
+            return;
         }
+        let Some(cb) = code.checked_add(32) else {
+            return;
+        };
+        let Some(cx) = u8::try_from(col).ok().and_then(|v| v.checked_add(32)) else {
+            return;
+        };
+        let Some(cy) = u8::try_from(row).ok().and_then(|v| v.checked_add(32)) else {
+            return;
+        };
+        self.input.add_bytes([0x1b, b'[', b'M', cb, cx, cy]);
     }
 }
 

@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::CellColor;
+
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Color([u8; 4]);
 
@@ -49,11 +51,11 @@ impl TerminalColors {
     /// The colour a cell names; `Default` is the background, since that is
     /// what it means for every attribute except the foreground.
     #[inline]
-    pub fn resolve(&self, color: vt100::Color) -> Color {
+    pub fn resolve(&self, color: CellColor) -> Color {
         match color {
-            vt100::Color::Idx(idx) => self.indexed(idx),
-            vt100::Color::Rgb(r, g, b) => Color::rgb(r, g, b),
-            vt100::Color::Default => self.background,
+            CellColor::Idx(idx) => self.indexed(idx),
+            CellColor::Rgb(r, g, b) => Color::rgb(r, g, b),
+            CellColor::Default => self.background,
         }
     }
 

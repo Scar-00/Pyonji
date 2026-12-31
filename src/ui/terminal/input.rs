@@ -141,7 +141,7 @@ impl EntityInputHandler for Terminal {
             .tab_layouts(self.rows, self.cols)
             .into_iter()
             .find(|(s, _)| *s == id)?;
-        let (row, col) = session.vt.screen().cursor_position();
+        let (row, col) = session.screen.status.cursor;
         let (cell_width, line_height) =
             self.cell_metrics(py.font_size, py.font_size * py.line_height)?;
         let text = self.input.preedit.as_deref().unwrap_or_default();

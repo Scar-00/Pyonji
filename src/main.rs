@@ -50,7 +50,7 @@ use gpui_component::{Icon, Root, TitleBar, WindowExt, notification::Notification
 use gpui_component_assets as gassets;
 use mlua::prelude::*;
 use path_absolutize::Absolutize as _;
-use pyonji_protocol::{Program, StateDir};
+use pyonji_protocol::{MouseMode, Program, StateDir};
 use smallvec::{SmallVec, smallvec};
 use tracing_subscriber::prelude::*;
 
@@ -562,16 +562,12 @@ impl Pyonji {
         });
     }
 
-    fn on_copy(&mut self, _: &ClipboardCopy, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_copy(&mut self, _: &ClipboardCopy, _: &mut Window, _: &mut Context<Self>) {
         if let Some(session) = self
             .active_session()
             .and_then(|id| self.session_manager.session(id))
-            && let Some(selection) = &session.selection
         {
-            let text = selection.text(session.vt.screen());
-            if !text.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
+            session.copy_selection();
         }
     }
 
@@ -602,7 +598,7 @@ impl Pyonji {
         if let Some(session) = self.session_manager.session_mut(id)
             && let Some(selection) = &mut session.selection
         {
-            selection.extend(session.vt.screen(), row, col);
+            selection.extend(&session.screen, row, col);
             cx.notify();
         }
     }
@@ -810,20 +806,16 @@ impl Pyonji {
         let Some(active_session) = self.active_session() else {
             return;
         };
-        let reset_scrollback = self
-            .session_manager
-            .session_mut(active_session)
-            .is_some_and(TerminalSession::reset_scrollback);
         let consumed = self
             .session_manager
             .session_mut(active_session)
-            .is_some_and(|session| session.handle_key_down(event));
+            .is_some_and(|session| {
+                session.reset_scrollback();
+                session.handle_key_down(event)
+            });
         if consumed {
             window.prevent_default();
             cx.stop_propagation();
-        }
-        if reset_scrollback {
-            cx.notify();
         }
     }
 
@@ -869,11 +861,11 @@ impl Pyonji {
                 .session_manager
                 .session(session_id)
                 .is_some_and(|session| {
-                    session.vt.screen().mouse_protocol_mode() == vt100::MouseProtocolMode::None
+                    session.screen.status.mouse_mode == MouseMode::None
                 });
         if local && event.button == MouseButton::Left {
             if let Some(session) = self.session_manager.session_mut(session_id) {
-                session.selection = Some(Selection::new(session.vt.screen(), row - 1, col - 1));
+                session.selection = Some(Selection::new(&session.screen, row - 1, col - 1));
                 self.selection_drag = Some(session_id);
                 cx.notify();
             }
@@ -1000,15 +992,10 @@ impl Pyonji {
         };
         if let Some(session) = self.session_manager.session_mut(session_id) {
             if uses_local_scrollback {
-                if whole_lines != 0 && session.scroll_scrollback(whole_lines) {
-                    cx.notify();
-                }
+                session.scroll_scrollback(whole_lines);
             } else {
-                let reset_scrollback = session.reset_scrollback();
+                session.reset_scrollback();
                 session.handle_mouse_wheel(lines, &event.modifiers, col, row);
-                if reset_scrollback {
-                    cx.notify();
-                }
             }
         }
         self.extend_selection(event.position, cx);

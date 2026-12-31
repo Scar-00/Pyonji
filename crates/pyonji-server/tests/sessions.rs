@@ -10,7 +10,7 @@ use std::{
 };
 
 use pyonji_protocol::{
-    ClientMessage, Layout, PaneLayout, Program, SCROLLBACK, ServerMessage, SessionInfo, StateDir,
+    ClientMessage, Layout, PaneLayout, Program, Screen, ServerMessage, SessionInfo, Spot, StateDir,
     TabLayout, TerminalColors,
     transport::{self, Reader, Writer},
 };
@@ -133,43 +133,40 @@ impl Client {
         }
     }
 
-    /// Follow a session the way the app does until it shows `text`.
-    fn wait_for_text(&mut self, id: u64, vt: &mut vt100::Parser, text: &str) {
-        self.wait(|message| {
-            match message {
-                ServerMessage::Output { id: from, data } if from == id => vt.process(&data),
-                ServerMessage::Resync(info) if info.id == id => *vt = restore(&info),
-                ServerMessage::Resized {
-                    id: from,
-                    rows,
-                    cols,
-                } if from == id => {
-                    vt.screen_mut()
-                        .set_size(rows.try_into().unwrap(), cols.try_into().unwrap());
+    /// Follow a session the way the app does until it looks as wanted.
+    fn wait_for(&mut self, id: u64, screen: &mut Screen, wanted: impl Fn(&Screen) -> bool) {
+        while !wanted(screen) {
+            if let ServerMessage::Draw { id: from, update } = self.reader.read().unwrap() {
+                self.send(&ClientMessage::Drawn);
+                if from == id {
+                    screen.apply(&update);
                 }
-                _ => {}
             }
-            vt.screen().contents().contains(text).then_some(())
-        });
+        }
+    }
+
+    fn wait_for_text(&mut self, id: u64, screen: &mut Screen, text: &str) {
+        self.wait_for(id, screen, |screen| contents(screen).contains(text));
     }
 }
 
-fn restore(info: &SessionInfo) -> vt100::Parser {
-    let mut vt = vt100::Parser::new(
-        info.rows.try_into().unwrap(),
-        info.cols.try_into().unwrap(),
-        SCROLLBACK,
-    );
-    vt.process(&info.snapshot);
-    vt
+fn contents(screen: &Screen) -> String {
+    let mut text = String::new();
+    for row in 0..screen.size().0 {
+        for cell in screen.row_cells(row).unwrap() {
+            text.push_str(match cell.contents() {
+                "" => " ",
+                text => text,
+            });
+        }
+        text.push('\n');
+    }
+    text
 }
 
-fn fresh() -> vt100::Parser {
-    vt100::Parser::new(
-        24.try_into().unwrap(),
-        80.try_into().unwrap(),
-        SCROLLBACK,
-    )
+/// The shell waits for its next line.
+fn settled(screen: &Screen) -> bool {
+    contents(screen).trim_end().ends_with('$')
 }
 
 fn single_tab(id: u64) -> Layout {
@@ -197,9 +194,9 @@ fn sessions_and_layout_outlive_their_clients() {
         id,
         name: Some("work".into()),
     });
-    let mut vt = fresh();
+    let mut screen = Screen::default();
     client.run(id, "echo $MARK-$((40+2)); cd /tmp");
-    client.wait_for_text(id, &mut vt, "from-client-42");
+    client.wait_for_text(id, &mut screen, "from-client-42");
     drop(client);
 
     let mut client = server.connect();
@@ -208,11 +205,11 @@ fn sessions_and_layout_outlive_their_clients() {
         panic!("expected the session");
     };
     assert_eq!((info.id, info.name.as_deref()), (id, Some("work")));
-    let mut vt = restore(info);
-    assert!(vt.screen().contents().contains("from-client-42"));
+    let mut screen = Screen::default();
+    client.wait_for_text(id, &mut screen, "from-client-42");
     // The same shell, not a new one.
     client.run(id, "echo in:$PWD");
-    client.wait_for_text(id, &mut vt, "in:/tmp");
+    client.wait_for_text(id, &mut screen, "in:/tmp");
 }
 
 #[test]
@@ -221,11 +218,12 @@ fn clients_share_a_session_and_the_latest_sizes_it() {
     let mut one = server.connect();
     let mut two = server.connect();
     let id = one.shell();
-    let info = two.wait(|message| match message {
-        ServerMessage::Created(info) => Some(info),
+    let created = two.wait(|message| match message {
+        ServerMessage::Created(info) => Some(info.id),
         _ => None,
     });
-    let (mut first, mut second) = (fresh(), restore(&info));
+    assert_eq!(created, id);
+    let (mut first, mut second) = (Screen::default(), Screen::default());
     two.send(&ClientMessage::Resize {
         id,
         rows: 10,
@@ -242,8 +240,11 @@ fn clients_share_a_session_and_the_latest_sizes_it() {
     one.run(id, "stty size; echo done-$((1+1))");
     one.wait_for_text(id, &mut first, "done-2");
     two.wait_for_text(id, &mut second, "done-2");
-    assert!(first.screen().contents().contains("30 100"));
-    assert_eq!(first.screen().contents(), second.screen().contents());
+    assert_eq!(first.size(), (30, 100));
+    assert!(contents(&first).contains("30 100"));
+    one.wait_for(id, &mut first, settled);
+    two.wait_for(id, &mut second, settled);
+    assert_eq!(first, second);
 
     // Session ids belong to whoever they were given to.
     two.send(&ClientMessage::Create {
@@ -323,18 +324,70 @@ fn an_exiting_shell_leaves_the_layout() {
 }
 
 #[test]
-fn a_slow_client_ends_up_with_the_right_screen() {
+fn a_slow_client_skips_to_the_newest_output() {
     let server = Server::start();
     let mut client = server.connect();
     let id = client.shell();
     client.run(id, "seq 1 3000000; echo end-$((1+1))");
-    // Longer than the server is willing to queue for.
     thread::sleep(Duration::from_secs(3));
-    let mut vt = fresh();
-    client.wait_for_text(id, &mut vt, "end-2");
-    assert!(vt.screen().contents().contains("3000000"));
-    vt.screen_mut().set_scrollback(1000);
-    assert!(vt.screen().contents().contains("2999000"));
+    let mut screen = Screen::default();
+    let mut drawn = 0;
+    while !contents(&screen).contains("end-2") {
+        if let ServerMessage::Draw { update, .. } = client.reader.read().unwrap() {
+            client.send(&ClientMessage::Drawn);
+            screen.apply(&update);
+            drawn += 1;
+        }
+    }
+    assert!(contents(&screen).contains("3000000"));
+    assert!(drawn < 100_000, "{drawn} updates");
+}
+
+#[test]
+fn each_client_scrolls_and_copies_on_its_own() {
+    let server = Server::start();
+    let mut one = server.connect();
+    let mut two = server.connect();
+    let id = one.shell();
+    let (mut first, mut second) = (Screen::default(), Screen::default());
+    one.run(id, "seq 1 5000; echo end-$((1+1))");
+    one.wait_for_text(id, &mut first, "end-2");
+    one.wait_for(id, &mut first, settled);
+    two.wait_for_text(id, &mut second, "end-2");
+
+    one.send(&ClientMessage::Scroll { id, lines: 100 });
+    one.wait_for(id, &mut first, |screen| screen.status.scrollback == 100);
+    let before = contents(&first);
+    let line = |screen: &Screen| contents(screen).lines().next().unwrap().trim().to_owned();
+    let top = line(&first);
+    assert!((4850..4950).contains(&top.parse::<u32>().unwrap()), "{top}");
+    one.send(&ClientMessage::Copy {
+        id,
+        revision: first.status.revision,
+        start: Spot { row: -100, col: 0 },
+        end: Spot { row: -99, col: 9 },
+    });
+    let copied = one.wait(|message| match message {
+        ServerMessage::Copied { text } => Some(text),
+        _ => None,
+    });
+    assert_eq!(copied, format!("{top}\n{}", top.parse::<u32>().unwrap() + 1));
+
+    // More output moves the end away, not the text being read.
+    two.run(id, "seq 1 50; echo more-$((1+1))");
+    two.wait_for_text(id, &mut second, "more-2");
+    assert_eq!(second.status.scrollback, 0);
+    one.wait_for(id, &mut first, |screen| screen.status.scrollback > 150);
+    assert_eq!(contents(&first), before);
+
+    one.send(&ClientMessage::Scroll {
+        id,
+        lines: i32::MAX,
+    });
+    one.wait_for(id, &mut first, |screen| screen.status.scrollback == 2000);
+    one.send(&ClientMessage::ScrollToEnd { id });
+    one.wait_for_text(id, &mut first, "more-2");
+    assert_eq!(first.status.scrollback, 0);
 }
 
 #[test]

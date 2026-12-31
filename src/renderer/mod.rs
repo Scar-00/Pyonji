@@ -14,7 +14,6 @@ use rayon::prelude::*;
 use anyhow::Result;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-use vt100::{CursorStyle, Screen};
 use wgpu::{
     CommandEncoderDescriptor, Device, LoadOp, Operations, Queue, RenderPassColorAttachment,
     RenderPassDescriptor, StoreOp, TextureFormat, TextureView,
@@ -23,6 +22,7 @@ use wgpu::{
 use crate::profiling::Stamp;
 use crate::terminal::{Divider, PaneGeometry, SplitDirection};
 
+use pyonji_protocol::{CellColor, CursorShape, Screen};
 pub use pyonji_protocol::{Color, TerminalColors};
 
 pub trait ColorExt {
@@ -74,18 +74,19 @@ impl Pane<'_> {
     fn visible_size(&self) -> (u16, u16) {
         let (rows, cols) = self.screen.size();
         (
-            rows.get().min(self.geometry.rows),
-            cols.get().min(self.geometry.cols),
+            rows.min(self.geometry.rows),
+            cols.min(self.geometry.cols),
         )
     }
 
     /// Where the cursor is, if it can be seen.
     fn cursor(&self) -> Option<(u16, u16)> {
-        let (row, col) = self.screen.cursor_position();
+        let status = &self.screen.status;
+        let (row, col) = status.cursor;
         let (rows, cols) = self.visible_size();
         // It rests just past the last column while a wrap is pending.
-        let visible = !self.screen.hide_cursor()
-            && self.screen.scrollback() == 0
+        let visible = !status.cursor_hidden
+            && status.scrollback == 0
             && row < rows
             && col <= cols;
         visible.then_some((row, col))
@@ -270,16 +271,16 @@ impl Renderer {
                 let x = cell_width * (f32::from(pane.geometry.x) + f32::from(col));
                 let y = self.line_height * (f32::from(pane.geometry.y) + f32::from(row) + 1.0);
                 let [x, y] = self.ndc([x, y], size);
-                let [w, h] = match pane.screen.cursor_style() {
-                    CursorStyle::BlinkVerticalBar | CursorStyle::SteadyVerticalBar => [
+                let [w, h] = match pane.screen.status.cursor_shape {
+                    CursorShape::Bar => [
                         (self.font_size * 0.18) / size[0] as f32,
                         (self.line_height * 2.0) / size[1] as f32,
                     ],
-                    CursorStyle::Default | CursorStyle::BlinkBlock | CursorStyle::SteadyBlock => [
+                    CursorShape::Block => [
                         (cell_width * 2.0) / size[0] as f32,
                         (self.line_height * 2.0) / size[1] as f32,
                     ],
-                    CursorStyle::BlinkUnderline | CursorStyle::SteadyUnderline => [
+                    CursorShape::Underline => [
                         (cell_width * 2.0) / size[0] as f32,
                         (self.line_height * 0.1) / size[1] as f32,
                     ],
@@ -546,7 +547,7 @@ fn build_block<'b>(
             // The second half of a wide character has no text of its
             // own, but isn't a gap: emoji sequences continue past it.
             let continuation = cell.is_wide_continuation();
-            let blank = !continuation && (contents.is_empty() || contents == " ");
+            let blank = !continuation && (contents.is_empty());
             let selected = selected_cols.as_ref().is_some_and(|cols| {
                 // A wide character's second half goes with its first.
                 let col = if cell.is_wide_continuation() {
@@ -559,7 +560,7 @@ fn build_block<'b>(
             // Most of a screen is empty cells in the default colours,
             // which the clear behind the grid already draws.
             let default_colors =
-                !selected && !cell.inverse() && cell.bgcolor() == vt100::Color::Default;
+                !selected && !cell.inverse() && cell.bgcolor() == CellColor::Default;
             if blank && default_colors {
                 text.end_line();
                 continue;
@@ -572,7 +573,7 @@ fn build_block<'b>(
                 (colors.selection_foreground, colors.selection_background)
             } else {
                 let fg_color = match cell.fgcolor() {
-                    vt100::Color::Default => colors.foreground,
+                    CellColor::Default => colors.foreground,
                     x => colors.resolve(x),
                 };
                 let bg_color = colors.resolve(cell.bgcolor());
