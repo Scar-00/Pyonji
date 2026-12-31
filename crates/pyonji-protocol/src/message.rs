@@ -52,6 +52,9 @@ pub enum ClientMessage {
         start: Spot,
         end: Spot,
     },
+    /// The sessions to send [`ServerMessage::Draw`]s for from now on, which
+    /// are none at first but those the client creates.
+    Watch(Vec<u64>),
     /// A [`ServerMessage::Draw`] has been dealt with. The server sends only
     /// so many ahead of these.
     Drawn,
@@ -66,8 +69,6 @@ pub enum ClientMessage {
     Colors(TerminalColors),
     /// Ask for more session ids.
     ReserveIds,
-    /// Keeps the connection known to be alive in both directions.
-    Ping,
 }
 
 /// A cell of a session. Rows count from the top of the screen as it is when
@@ -93,7 +94,8 @@ pub struct SessionInfo {
 pub enum ServerMessage {
     /// Everything the server has. Replaces whatever the client knew.
     Welcome {
-        host: String,
+        /// See [`ServerRef::instance`](crate::ServerRef::instance).
+        instance: u64,
         sessions: Vec<SessionInfo>,
         revision: u64,
         layout: Layout,
@@ -113,5 +115,4 @@ pub enum ServerMessage {
     Closed { id: u64, error: Option<String> },
     Layout { revision: u64, layout: Layout },
     Ids(Range<u64>),
-    Pong,
 }

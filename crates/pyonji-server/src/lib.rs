@@ -10,16 +10,14 @@ mod state;
 use std::{
     fs::File,
     hash::{BuildHasher as _, RandomState},
-    io,
-    net::{IpAddr, Ipv4Addr, TcpListener, TcpStream},
+    io::{self, Write as _},
+    net::{IpAddr, Ipv4Addr},
+    num::NonZero,
     path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    process::{Command, Stdio},
+    sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -29,11 +27,24 @@ use pyonji_protocol::{
     transport::{self, Identity, Opening, Reader, Writer},
 };
 use state::Shared;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    runtime,
+    sync::Semaphore,
+    time::{Instant, sleep, sleep_until, timeout},
+};
 
 /// How long a server nobody needs stays around.
 const IDLE_LIMIT: Duration = Duration::from_secs(15);
+/// How long the layout may be ahead of what is written down, so that dragging
+/// a divider doesn't write a file for every step.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// Connections that may be yet to say what they want at any one time.
 const MAX_OPENING: usize = 32;
+/// How long a client gets to say hello.
+const HELLO_LIMIT: Duration = Duration::from_secs(5);
+/// Enough that one busy session doesn't hold up the others.
+const MAX_WORKERS: usize = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -65,54 +76,115 @@ pub fn run(state_dir: &StateDir, options: &Options) -> Result<()> {
         // when there is nothing to leave.
         unsafe { libc::setsid() };
     }
+    let workers = thread::available_parallelism().map_or(1, NonZero::get);
+    let runtime = runtime::Builder::new_multi_thread()
+        .worker_threads(workers.min(MAX_WORKERS))
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(serve(state_dir, options));
+    // Not waiting for a pseudoconsole that takes its time to close.
+    runtime.shutdown_background();
+    result
+}
+
+async fn serve(state_dir: &StateDir, options: &Options) -> Result<()> {
     let shared = Shared::default();
+    // The sessions on other machines may well have outlived the last server.
+    if let Some(layout) = state_dir.saved_layout() {
+        shared.lock().restore_layout(layout);
+    }
     let identity = Arc::new(Identity {
         // Differs with each hasher, which is random enough to tell servers apart.
         id: RandomState::new().hash_one(std::process::id()),
         host: state::host_name(),
     });
 
-    let remote = options.listen.as_deref().map(|address| {
-        let address = with_default_port(address);
-        TcpListener::bind(&address).with_context(|| format!("can't listen on {address}"))
-    });
-    let remote = match remote.transpose() {
-        Ok(remote) => remote,
-        Err(error) if options.automatic => {
-            eprintln!("{error:#}");
-            shared.lock().notice = Some(format!("Other machines can't connect: {error:#}"));
-            None
+    let remote = match &options.listen {
+        None => None,
+        Some(address) => {
+            let address = with_default_port(address);
+            let bound = TcpListener::bind(&address).await;
+            match bound.with_context(|| format!("can't listen on {address}")) {
+                Ok(remote) => Some(remote),
+                Err(error) if options.automatic => {
+                    eprintln!("{error:#}");
+                    let notice = format!("Other machines can't connect: {error:#}");
+                    shared.lock().notice = Some(notice);
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Err(error) => return Err(error),
     };
     let stays = !options.automatic || remote.is_some();
     if let Some(remote) = remote {
         eprintln!("listening on {}", remote.local_addr()?);
-        let (shared, identity) = (shared.clone(), identity.clone());
-        thread::spawn(move || serve(&remote, &shared, &identity, false));
+        tokio::spawn(accept(remote, shared.clone(), identity.clone(), false));
     }
 
-    let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     state_dir.set_running(Running {
         port: local.local_addr()?.port(),
         pid: std::process::id(),
     })?;
-    thread::spawn({
-        let shared = shared.clone();
-        move || serve(&local, &shared, &identity, true)
-    });
-
-    let mut needed = Instant::now();
-    while !shared.stopped(Duration::from_secs(1)) {
-        if stays || shared.lock().in_use() {
-            needed = Instant::now();
-        } else if needed.elapsed() > IDLE_LIMIT {
-            break;
-        }
+    tokio::spawn(accept(local, shared.clone(), identity, true));
+    if options.automatic {
+        // For the app that started this, which may be gone already.
+        _ = writeln!(io::stdout(), "ready");
     }
+
+    look_after(state_dir, &shared, stays).await;
+    save_layout(state_dir, &shared);
     state_dir.clear_running();
     shared.close_everything();
     Ok(())
+}
+
+/// Until the server is stopped or, unless it `stays`, no longer needed.
+async fn look_after(state_dir: &StateDir, shared: &Shared, stays: bool) {
+    let mut save_at = None;
+    let mut leave_at = None;
+    loop {
+        {
+            let state = shared.lock();
+            if state.stopping {
+                return;
+            }
+            if state.is_unsaved() {
+                save_at.get_or_insert_with(|| Instant::now() + SAVE_DELAY);
+            }
+            if stays || state.in_use() {
+                leave_at = None;
+            } else {
+                leave_at.get_or_insert_with(|| Instant::now() + IDLE_LIMIT);
+            }
+        }
+        tokio::select! {
+            () = shared.changed() => {}
+            () = until(save_at) => {
+                save_layout(state_dir, shared);
+                save_at = None;
+            }
+            () = until(leave_at) => return,
+        }
+    }
+}
+
+/// Never, if there is no such time.
+async fn until(time: Option<Instant>) {
+    match time {
+        Some(time) => sleep_until(time).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn save_layout(state_dir: &StateDir, shared: &Shared) {
+    let layout = shared.lock().unsaved_layout();
+    if let Some(layout) = layout
+        && let Err(error) = state_dir.save_layout(&layout)
+    {
+        eprintln!("{error:#}");
+    }
 }
 
 pub fn with_default_port(address: &str) -> String {
@@ -131,19 +203,18 @@ pub fn with_default_port(address: &str) -> String {
 }
 
 /// Connect to this machine's running server, if there is one.
-pub fn connect_local(state_dir: &StateDir) -> io::Result<TcpStream> {
+pub async fn connect_local(state_dir: &StateDir) -> io::Result<TcpStream> {
     let running = state_dir
         .running()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no server is running"))?;
-    TcpStream::connect_timeout(
-        &(Ipv4Addr::LOCALHOST, running.port).into(),
-        Duration::from_secs(2),
-    )
+    let connecting = TcpStream::connect((Ipv4Addr::LOCALHOST, running.port));
+    timeout(Duration::from_secs(2), connecting).await?
 }
 
-/// Start `exe`, which must run a server when told `--server`, in the
-/// background. It outlives the process that started it.
-pub fn spawn(exe: PathBuf, state: &StateDir, listen: Option<&str>) -> Result<Child> {
+/// How to start `exe`, which must run a server when told `--server`, in the
+/// background. It outlives the process that starts it, and writes a line once
+/// it can be connected to, or none if another server is there already.
+pub fn command(exe: PathBuf, state: &StateDir, listen: Option<&str>) -> Result<Command> {
     let mut command = Command::new(exe);
     command.arg("--server");
     if let Some(listen) = listen {
@@ -156,7 +227,7 @@ pub fn spawn(exe: PathBuf, state: &StateDir, listen: Option<&str>) -> Result<Chi
     command
         .env("PYONJI_STATE_DIR", std::path::absolute(state.path())?)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(File::create(state.log_path())?);
     #[cfg(windows)]
     {
@@ -165,12 +236,15 @@ pub fn spawn(exe: PathBuf, state: &StateDir, listen: Option<&str>) -> Result<Chi
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
-    Ok(command.spawn()?)
+    Ok(command)
 }
 
 /// Stop this machine's server, whatever version it is. Closes its sessions.
 pub fn stop(state_dir: &StateDir) -> Result<()> {
-    transport::stop(connect_local(state_dir)?)?;
+    let runtime = runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async { transport::stop(connect_local(state_dir).await?).await })?;
     Ok(())
 }
 
@@ -190,14 +264,15 @@ fn is_near(address: IpAddr) -> bool {
     }
 }
 
-fn serve(listener: &TcpListener, shared: &Shared, identity: &Arc<Identity>, local: bool) {
-    let opening_now = Arc::new(AtomicUsize::new(0));
+async fn accept(listener: TcpListener, shared: Shared, identity: Arc<Identity>, local: bool) {
+    let opening = Arc::new(Semaphore::new(MAX_OPENING));
     loop {
-        let (stream, peer) = match listener.accept() {
+        let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(error) => {
                 eprintln!("failed to accept a connection: {error}");
-                thread::sleep(Duration::from_millis(200));
+                // Likely out of descriptors, and that not over at once.
+                sleep(Duration::from_millis(200)).await;
                 continue;
             }
         };
@@ -205,19 +280,18 @@ fn serve(listener: &TcpListener, shared: &Shared, identity: &Arc<Identity>, loca
             eprintln!("turned away {peer}: not on the local network or Tailscale");
             continue;
         }
-        // Strangers can't tie up more than a few threads.
-        if opening_now.fetch_add(1, Ordering::Relaxed) >= MAX_OPENING {
-            opening_now.fetch_sub(1, Ordering::Relaxed);
+        // Strangers can't have more than a few connections open.
+        let Ok(permit) = opening.clone().try_acquire_owned() else {
             continue;
-        }
+        };
         let (shared, identity) = (shared.clone(), identity.clone());
-        let opening_now = opening_now.clone();
-        thread::spawn(move || {
-            let opening = transport::accept(stream, &identity, local);
-            opening_now.fetch_sub(1, Ordering::Relaxed);
-            match opening {
+        tokio::spawn(async move {
+            let opened =
+                transport::accept(stream, &identity, || shared.sessions(), local).await;
+            drop(permit);
+            match opened {
                 Ok(Opening::Connect(reader, writer)) => {
-                    if let Err(error) = attend(&shared, reader, writer) {
+                    if let Err(error) = attend(&shared, identity.id, reader, writer).await {
                         eprintln!("lost client {peer}: {error}");
                     }
                 }
@@ -230,20 +304,32 @@ fn serve(listener: &TcpListener, shared: &Shared, identity: &Arc<Identity>, loca
 }
 
 /// Serve one client until it leaves.
-fn attend(shared: &Shared, mut reader: Reader, writer: Writer) -> io::Result<()> {
-    let ClientMessage::Hello { colors } = reader.read()? else {
+async fn attend(
+    shared: &Shared,
+    instance: u64,
+    mut reader: Reader,
+    mut writer: Writer,
+) -> io::Result<()> {
+    let ClientMessage::Hello { colors } = timeout(HELLO_LIMIT, reader.read()).await?? else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the client did not say hello",
         ));
     };
-    let client = shared.join(colors, writer)?;
-    let result = loop {
-        match reader.read::<ClientMessage>() {
-            Ok(message) => shared.handle(client, message),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
-            Err(error) => break Err(error),
+    let (client, outbox) = shared.join(instance, colors);
+    let receive = async {
+        loop {
+            match reader.read().await {
+                Ok(message) => shared.handle(client, message),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) => return Err(error),
+            }
         }
+    };
+    // The connection is over as soon as either way of it is.
+    let result = tokio::select! {
+        result = receive => result,
+        result = shared.send_to(client, &outbox, &mut writer) => result,
     };
     shared.leave(client);
     result

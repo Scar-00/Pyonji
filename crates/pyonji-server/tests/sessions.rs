@@ -2,27 +2,32 @@
 #![cfg(unix)]
 
 use std::{
-    net::TcpStream,
+    io,
     ops::Range,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use pyonji_protocol::{
-    ClientMessage, Layout, PaneLayout, Program, Screen, ServerMessage, SessionInfo, Spot, StateDir,
-    TabLayout, TerminalColors,
+    ClientMessage, Layout, PaneLayout, Program, Screen, ServerMessage, ServerRef, SessionInfo, SessionRef,
+    Spot, StateDir, TabLayout, TerminalColors,
     transport::{self, Reader, Writer},
 };
 use pyonji_server::Options;
+use serde::de::DeserializeOwned;
+use tokio::runtime::{self, Runtime};
 
 struct Server {
-    dir: tempfile::TempDir,
+    dir: Option<tempfile::TempDir>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Server {
     fn start() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap())
+    }
+
+    fn start_in(dir: tempfile::TempDir) -> Self {
         let state = StateDir::at(dir.path()).unwrap();
         let options = Options {
             listen: None,
@@ -30,36 +35,54 @@ impl Server {
         };
         let thread = thread::spawn(move || pyonji_server::run(&state, &options).unwrap());
         Self {
-            dir,
+            dir: Some(dir),
             thread: Some(thread),
         }
     }
 
     fn state(&self) -> StateDir {
-        StateDir::at(self.dir.path()).unwrap()
+        StateDir::at(self.dir.as_ref().unwrap().path()).unwrap()
     }
 
     fn connect(&self) -> Client {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let stream = loop {
-            match pyonji_server::connect_local(&self.state()) {
-                Ok(stream) => break stream,
+        loop {
+            match Client::connect(&self.state()) {
+                Ok(client) => break client,
                 Err(error) => assert!(Instant::now() < deadline, "{error}"),
             }
             thread::sleep(Duration::from_millis(20));
-        };
-        Client::new(stream)
+        }
+    }
+}
+
+impl Server {
+    /// Stop it, keeping what it wrote down.
+    fn stop(mut self) -> tempfile::TempDir {
+        self.end();
+        self.dir.take().unwrap()
+    }
+
+    fn end(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            // It may not have got around to listening yet.
+            while pyonji_server::stop(&self.state()).is_err() {
+                thread::sleep(Duration::from_millis(20));
+            }
+            thread.join().unwrap();
+        }
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        pyonji_server::stop(&self.state()).unwrap();
-        self.thread.take().unwrap().join().unwrap();
+        self.end();
     }
 }
 
+/// One that does a single thing at a time, for the tests to be plain.
 struct Client {
+    runtime: Runtime,
     reader: Reader,
     writer: Writer,
     sessions: Vec<SessionInfo>,
@@ -69,35 +92,45 @@ struct Client {
 }
 
 impl Client {
-    fn new(stream: TcpStream) -> Self {
-        let (mut reader, mut writer) = transport::connect(stream).unwrap();
-        writer
-            .write(&ClientMessage::Hello {
-                colors: TerminalColors::DEFAULT,
-            })
-            .unwrap();
+    fn connect(state: &StateDir) -> io::Result<Self> {
+        let runtime = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (reader, writer, welcome) = runtime.block_on(async {
+            let stream = pyonji_server::connect_local(state).await?;
+            let (mut reader, mut writer) = transport::connect(stream).await?;
+            let colors = TerminalColors::DEFAULT;
+            writer.write(&ClientMessage::Hello { colors }).await?;
+            let welcome = reader.read().await?;
+            io::Result::Ok((reader, writer, welcome))
+        })?;
         let ServerMessage::Welcome {
             sessions,
             revision,
             layout,
             ids,
             ..
-        } = reader.read().unwrap()
+        } = welcome
         else {
             panic!("expected a welcome");
         };
-        Self {
+        Ok(Self {
+            runtime,
             reader,
             writer,
             sessions,
             revision,
             layout,
             ids,
-        }
+        })
     }
 
     fn send(&mut self, message: &ClientMessage) {
-        self.writer.write(message).unwrap();
+        self.runtime.block_on(self.writer.write(message)).unwrap();
+    }
+
+    fn read<T: DeserializeOwned>(&mut self) -> T {
+        self.runtime.block_on(self.reader.read()).unwrap()
     }
 
     fn shell(&mut self) -> u64 {
@@ -126,7 +159,7 @@ impl Client {
 
     fn wait<T>(&mut self, mut found: impl FnMut(ServerMessage) -> Option<T>) -> T {
         loop {
-            if let Some(value) = found(self.reader.read().unwrap()) {
+            if let Some(value) = found(self.read()) {
                 return value;
             }
         }
@@ -135,7 +168,7 @@ impl Client {
     /// Follow a session the way the app does until it looks as wanted.
     fn wait_for(&mut self, id: u64, screen: &mut Screen, wanted: impl Fn(&Screen) -> bool) {
         while !wanted(screen) {
-            if let ServerMessage::Draw { id: from, update } = self.reader.read().unwrap() {
+            if let ServerMessage::Draw { id: from, update } = self.read() {
                 self.send(&ClientMessage::Drawn);
                 if from == id {
                     screen.apply(&update);
@@ -172,8 +205,8 @@ fn single_tab(id: u64) -> Layout {
     Layout {
         current_tab: Some(0),
         tabs: vec![Some(TabLayout {
-            root: PaneLayout::Leaf(id),
-            active: id,
+            root: PaneLayout::Leaf(SessionRef::local(id)),
+            active: SessionRef::local(id),
             focused: false,
         })],
     }
@@ -204,6 +237,7 @@ fn sessions_and_layout_outlive_their_clients() {
         panic!("expected the session");
     };
     assert_eq!((info.id, info.name.as_deref()), (id, Some("work")));
+    client.send(&ClientMessage::Watch(vec![id]));
     let mut screen = Screen::default();
     client.wait_for_text(id, &mut screen, "from-client-42");
     // The same shell, not a new one.
@@ -222,6 +256,7 @@ fn clients_share_a_session_and_the_latest_sizes_it() {
         _ => None,
     });
     assert_eq!(created, id);
+    two.send(&ClientMessage::Watch(vec![id]));
     let (mut first, mut second) = (Screen::default(), Screen::default());
     two.send(&ClientMessage::Resize {
         id,
@@ -332,7 +367,7 @@ fn a_slow_client_skips_to_the_newest_output() {
     let mut screen = Screen::default();
     let mut drawn = 0;
     while !contents(&screen).contains("end-2") {
-        if let ServerMessage::Draw { update, .. } = client.reader.read().unwrap() {
+        if let ServerMessage::Draw { update, .. } = client.read() {
             client.send(&ClientMessage::Drawn);
             screen.apply(&update);
             drawn += 1;
@@ -352,6 +387,7 @@ fn each_client_scrolls_and_copies_on_its_own() {
     one.run(id, "seq 1 5000; echo end-$((1+1))");
     one.wait_for_text(id, &mut first, "end-2");
     one.wait_for(id, &mut first, settled);
+    two.send(&ClientMessage::Watch(vec![id]));
     two.wait_for_text(id, &mut second, "end-2");
 
     one.send(&ClientMessage::Scroll { id, lines: 100 });
@@ -400,4 +436,61 @@ fn only_one_server_runs() {
         ..manual
     };
     pyonji_server::run(&server.state(), &automatic).unwrap();
+}
+
+#[test]
+fn only_watched_sessions_are_drawn() {
+    let server = Server::start();
+    let mut one = server.connect();
+    let mut two = server.connect();
+    let (a, b) = (one.shell(), one.shell());
+    two.send(&ClientMessage::Watch(vec![b]));
+    let mut screen = Screen::default();
+    one.run(a, "echo a-$((1+1))");
+    one.wait_for_text(a, &mut screen, "a-2");
+    one.run(b, "echo b-$((1+1))");
+    let mut screen = Screen::default();
+    while !contents(&screen).contains("b-2") {
+        if let ServerMessage::Draw { id, update } = two.read() {
+            assert_eq!(id, b);
+            two.send(&ClientMessage::Drawn);
+            screen.apply(&update);
+        }
+    }
+    // One that was running all along is drawn whole once it is wanted.
+    two.send(&ClientMessage::Watch(vec![a]));
+    two.wait_for_text(a, &mut Screen::default(), "a-2");
+}
+
+#[test]
+fn panes_of_other_machines_outlive_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = SessionRef {
+        server: Some(ServerRef {
+            name: "pi".into(),
+            address: "192.168.1.5".into(),
+            instance: 9,
+        }),
+        id: 0,
+    };
+    let remote_tab = TabLayout {
+        root: PaneLayout::Leaf(elsewhere.clone()),
+        active: elsewhere,
+        focused: false,
+    };
+    let server = Server::start_in(dir);
+    let mut client = server.connect();
+    let id = client.shell();
+    let mut layout = single_tab(id);
+    layout.tabs.push(Some(remote_tab.clone()));
+    client.send(&ClientMessage::SetLayout {
+        base: client.revision,
+        layout,
+    });
+    // Its own sessions aren't taken for those of others, and the other way.
+    client.send(&ClientMessage::Kill { id });
+    client.wait(|message| matches!(message, ServerMessage::Closed { .. }).then_some(()));
+    let server = Server::start_in(server.stop());
+    let client = server.connect();
+    assert_eq!(client.layout.tabs, [None, Some(remote_tab)]);
 }

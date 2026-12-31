@@ -1,7 +1,12 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use tokio::{
+    sync::Notify,
+    time::{Instant, timeout_at},
 };
 
 /// The time between two rounds of drawing. A change after a quiet moment is
@@ -17,7 +22,7 @@ pub type Frame = Arc<Vec<u8>>;
 #[derive(Default)]
 pub struct Outbox {
     queue: Mutex<Queue>,
-    changed: Condvar,
+    changed: Notify,
 }
 
 #[derive(Default)]
@@ -28,15 +33,14 @@ struct Queue {
     stale: BTreeSet<u64>,
     /// The sizes of the updates the client has yet to say it has drawn.
     unseen: VecDeque<usize>,
-    drawn_at: Option<Instant>,
-    closed: bool,
+    /// When the next round of drawing may be.
+    draw_at: Option<Instant>,
 }
 
 pub enum Next {
     Send(Frame),
     /// Everything else is sent; these sessions need drawing.
     Draw(BTreeSet<u64>),
-    Closed,
 }
 
 impl Outbox {
@@ -65,39 +69,34 @@ impl Outbox {
         self.changed.notify_one();
     }
 
-    pub fn close(&self) {
-        self.lock().closed = true;
-        self.changed.notify_one();
-    }
-
-    /// Waits for something to do.
-    pub fn next(&self) -> Next {
-        let mut queue = self.lock();
+    /// Waits for something to do. Only one may at a time.
+    pub async fn next(&self) -> Next {
         loop {
-            if queue.closed {
-                return Next::Closed;
-            }
-            if let Some(frame) = queue.frames.pop_front() {
-                return Next::Send(frame);
-            }
-            let ready = !queue.stale.is_empty() && queue.unseen.iter().sum::<usize>() < MAX_UNSEEN;
-            let wait = queue
-                .drawn_at
-                .map_or(Duration::ZERO, |at| FRAME.saturating_sub(at.elapsed()));
-            if ready && wait.is_zero() {
-                queue.drawn_at = Some(Instant::now());
-                return Next::Draw(std::mem::take(&mut queue.stale));
-            }
-            queue = if ready {
-                self.changed
-                    .wait_timeout(queue, wait)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0
-            } else {
-                self.changed
-                    .wait(queue)
-                    .unwrap_or_else(PoisonError::into_inner)
+            let draw_at = {
+                let mut queue = self.lock();
+                if let Some(frame) = queue.frames.pop_front() {
+                    return Next::Send(frame);
+                }
+                let behind = queue.unseen.iter().sum::<usize>() >= MAX_UNSEEN;
+                if queue.stale.is_empty() || behind {
+                    None
+                } else {
+                    let now = Instant::now();
+                    match queue.draw_at {
+                        Some(at) if at > now => Some(at),
+                        _ => {
+                            queue.draw_at = Some(now + FRAME);
+                            return Next::Draw(std::mem::take(&mut queue.stale));
+                        }
+                    }
+                }
             };
+            // Anything that changed since the lock was let go is remembered.
+            let changed = self.changed.notified();
+            match draw_at {
+                Some(at) => _ = timeout_at(at, changed).await,
+                None => changed.await,
+            }
         }
     }
 }
@@ -106,26 +105,23 @@ impl Outbox {
 mod tests {
     use super::*;
 
-    #[test]
-    fn changes_are_merged_and_wait_for_a_client_that_is_behind() {
+    #[tokio::test]
+    async fn changes_are_merged_and_wait_for_a_client_that_is_behind() {
         let outbox = Outbox::default();
         outbox.redraw(1);
         outbox.redraw(2);
         outbox.redraw(1);
         outbox.push(Arc::new(b"first".to_vec()));
-        assert!(matches!(outbox.next(), Next::Send(frame) if *frame == b"first"));
-        assert!(matches!(outbox.next(), Next::Draw(stale) if stale == BTreeSet::from([1, 2])));
+        assert!(matches!(outbox.next().await, Next::Send(frame) if *frame == b"first"));
+        let next = outbox.next().await;
+        assert!(matches!(next, Next::Draw(stale) if stale == BTreeSet::from([1, 2])));
 
         outbox.sent_drawing(MAX_UNSEEN);
         outbox.redraw(1);
-        std::thread::scope(|scope| {
-            let next = scope.spawn(|| outbox.next());
-            std::thread::sleep(FRAME * 5);
-            assert!(!next.is_finished(), "drew for a client that is behind");
-            outbox.drawn();
-            assert!(matches!(next.join().unwrap(), Next::Draw(stale) if stale == BTreeSet::from([1])));
-        });
-        outbox.close();
-        assert!(matches!(outbox.next(), Next::Closed));
+        let early = tokio::time::timeout(FRAME * 5, outbox.next()).await;
+        assert!(early.is_err(), "drew for a client that is behind");
+        outbox.drawn();
+        let next = outbox.next().await;
+        assert!(matches!(next, Next::Draw(stale) if stale == BTreeSet::from([1])));
     }
 }

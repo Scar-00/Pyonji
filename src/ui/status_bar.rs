@@ -643,15 +643,17 @@ fn prompt_label(label: &'static str, cx: &App) -> impl IntoElement {
         .child(label)
 }
 
-/// Which server the window is connected to, and the way to another. Quiet
-/// while it is simply this machine's and all is well.
+/// Which machine the session in front is on, and the way to others. Quiet
+/// while it is simply this one and all is well.
 fn server_status(pyonji: &WeakEntity<Pyonji>, cx: &App) -> Option<impl IntoElement> {
-    let status = pyonji.upgrade()?.read(cx).workspace.status();
+    let py = pyonji.upgrade()?;
+    let py = py.read(cx);
+    let (status, trouble) = py.workspace.status(py.active_session().map(|id| id.host));
     let theme = cx.theme();
-    let (status, color) = match status {
-        None => ("local".into(), theme.text_muted),
-        Some((status, false)) => (status, theme.accent),
-        Some((status, true)) => (status, theme.warning),
+    let color = match &*status {
+        _ if trouble => theme.warning,
+        "local" => theme.text_muted,
+        _ => theme.accent,
     };
     let pyonji = pyonji.clone();
     Some(

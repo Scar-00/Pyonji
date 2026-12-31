@@ -20,8 +20,10 @@ A terminal emulator whose grid is drawn on the GPU, configured from Lua.
   or underline — so applications that set it are honoured.
 - **IME preedit** and clipboard paste on <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>.
 - **Sessions that outlive the window.** A server in the background keeps the
-  shells, their screens and the tab layout. Close the app and open it again,
-  or connect from another machine, and everything is where it was.
+  shells, their screens and the tab layout. Close the app and open it again
+  and everything is where it was.
+- **Many machines in one window.** Every pane can be on another machine that
+  runs a server, found on the local network or Tailscale.
 - **SSH sessions** over libssh2, declared in the config.
 - **Overlays** for the command palette, the session list, a directory picker,
   and the release screen.
@@ -107,13 +109,20 @@ only the cells it shows and is sent what changes about them, at most 125 times
 a second, so output nobody could follow is never sent. Scrolling back and
 copying ask the server.
 
-Several windows, on one machine or many, can show the same sessions at once.
-They share tabs and splits, but each has its own tab in front. A session takes
-the size of the window that last used it.
+Tabs and splits can hold sessions of several machines side by side. The
+server of the machine the app runs on keeps the layout, along with which
+machine each pane is on, and the app connects to every machine it needs. So
+closing the app, or restarting its machine, loses no session that runs
+elsewhere: it is back in its pane once its machine answers.
+
+Several windows on one machine share its tabs and splits, but each has its own
+tab in front. Windows on different machines have layouts of their own and can
+still show the same session. It takes the size of the window that last used
+it.
 
 | Command | |
 |---|---|
-| `pyonji --connect pi` | open showing the server `pi` from the config, or at that address |
+| `pyonji --connect pi` | open with a session on the server `pi` from the config, or at that address |
 | `pyonji --stop-server` | close this machine's sessions and stop its server |
 
 To reach another machine's sessions, run a server there. `pyonji-server` is
@@ -130,14 +139,19 @@ Or, to share the sessions of a machine that runs the app, set
 starts, so stop a running one first. Either way the machine's firewall has to
 let in TCP port 7717.
 
-Then click the server's name in the status bar, or run `servers` from the
-command palette. It lists the servers it finds on the local network and on
-Tailscale, and takes an address for any other. Finding them means trying port
-7717 on the addresses around this machine's own and on Tailscale peers that
-are online, each time the list is opened.
+Then click the machine's name in the status bar, or run `servers` from the
+command palette. It lists this machine and the servers it finds on the local
+network and on Tailscale, each with the sessions it already has, and takes an
+address for any other. <kbd>Enter</kbd> opens a new session, or the running
+one that is selected, in a new tab, and <kbd>Shift</kbd>+<kbd>Enter</kbd>
+next to what is in the current one. Splitting a pane starts the new session
+on the same machine; a new tab starts one here.
+
+Finding servers means trying port 7717 on the addresses around this machine's
+own and on Tailscale peers that are online, each time the list is opened.
 
 Servers can also be named in the config, which offers them in the palette as
-`server: pi` and to `py.connect("pi")`:
+`server: pi` and to `py.connect("pi")`, or `py.connect("pi", "split")`:
 
 ```lua
 py:config({
@@ -275,7 +289,7 @@ end);
 |---|---|
 | `py:open_palette()` | command palette |
 | `py:open_sessions()` | session list |
-| `py:open_servers()` | servers nearby, to connect to one |
+| `py:open_servers()` | other machines, to open a session on one |
 | `py:open_detached()` | detached sessions and attachment destination |
 | `py:open_opener()` | directory picker |
 | `py:open_releases()` | release screen and updater |

@@ -4,9 +4,9 @@ use crate::renderer::{Color, TerminalColors};
 use crate::terminal::{SessionId, SplitDirection};
 use crate::ui::OverlayScreen;
 use crate::util::UnsafeRefMut;
+use crate::workspace::Place;
 use crate::{EnterLuaRepl, EnterRename, ExecKeybind, OpenPalette, Pyonji};
 use anyhow::{anyhow, Context as _, Result};
-use pyonji_protocol::ClientMessage;
 use async_channel::Sender;
 use gpui::{App, Context, Entity, EntityId, KeyBinding, WeakEntity, Window};
 use mlua::{prelude::*, FromLua};
@@ -287,8 +287,7 @@ impl LuaUserData for LuaProxy {
                 if this.py.session_manager.session(id).is_none() {
                     return Ok(false);
                 }
-                this.py.session_manager.send(ClientMessage::Kill { id: id.0 });
-                this.py.close_session(id, &mut this.cx.as_ctx());
+                this.py.end_session(id, &mut this.cx.as_ctx());
                 Ok(true)
             })
         });
@@ -464,17 +463,28 @@ impl LuaUserData for LuaProxy {
         methods.add_function("open_opener", |lua, this: Option<LuaAnyUserData>| {
             callable_action!(lua, this => |this: &mut Self| -> LuaResult<()> {
                 let window = this.window.as_mut();
-                this.py.open_opener(window, &mut this.cx.as_ctx());
+                this.py.overlay.update(this.cx.app.as_mut(), |this, cx| {
+                    this.open(OverlayScreen::Opener, window, cx);
+                });
                 Ok(())
             })
         });
         methods.add_function("connect", |lua, args: LuaMultiValue| {
-            let (this, (name,)) = args!(args, lua, (Option<String>,));
+            let (this, (name, place)) = args!(args, lua, (Option<String>, Option<String>));
+            let place = match place.as_deref() {
+                None | Some("tab") => Place::Tab,
+                Some("split") => Place::Split,
+                Some(other) => {
+                    let error = format!("`{other}` is neither \"tab\" nor \"split\"");
+                    return Err(LuaError::runtime(error));
+                }
+            };
             callable_action!(lua, this => {
                 let name = name.clone();
                 move |this: &mut Self| -> LuaResult<()> {
                     let window = this.window.as_mut();
-                    this.py.connect(name.as_deref(), window, &mut this.cx.as_ctx())?;
+                    this.py
+                        .open_on_named(name.as_deref(), place, window, &mut this.cx.as_ctx())?;
                     Ok(())
                 }
             })
@@ -541,7 +551,7 @@ impl LuaUserData for LuaProxy {
             lua.create_sequence_from(this.py.detached_sessions.clone())
         });
         fields.add_field_method_get("server", |_, this| {
-            Ok(this.py.workspace.remote_name().map(str::to_owned))
+            Ok(this.py.active_remote().map(str::to_owned))
         });
         fields.add_field_method_get("ssh_sessions", |lua, this| {
             let table = lua.create_table()?;

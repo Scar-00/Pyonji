@@ -9,6 +9,8 @@ use std::{
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::Layout;
+
 /// How to reach the running server from the same machine.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Running {
@@ -65,6 +67,19 @@ impl StateDir {
 
     pub fn clear_running(&self) {
         _ = fs::remove_file(self.0.join("server.json"));
+    }
+
+    /// The layout as the last server left it. Only its panes showing sessions
+    /// of other machines still mean anything.
+    pub fn saved_layout(&self) -> Option<Layout> {
+        serde_json::from_str(&fs::read_to_string(self.0.join("layout.json")).ok()?).ok()
+    }
+
+    pub fn save_layout(&self, layout: &Layout) -> Result<()> {
+        let temporary = self.0.join("layout.json.new");
+        write_private(&temporary, serde_json::to_string(layout)?.as_bytes())?;
+        fs::rename(temporary, self.0.join("layout.json"))?;
+        Ok(())
     }
 
     /// Held for as long as a server runs, so there is only ever one. `None`

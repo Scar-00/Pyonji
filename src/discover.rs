@@ -6,27 +6,35 @@
 
 use std::{
     collections::BTreeSet,
-    net::{IpAddr, Ipv4Addr, TcpStream},
-    process::{Command, Stdio},
-    thread,
+    net::{IpAddr, Ipv4Addr},
+    process::Stdio,
     time::Duration,
 };
 
 use async_channel::{Receiver, Sender};
+use futures::{StreamExt as _, future::join_all, stream};
 use pyonji_protocol::{
-    DEFAULT_PORT, PROTOCOL_VERSION,
+    SessionInfo,
     transport::{self, Identity},
 };
 use serde_json::Value;
+use tokio::{
+    net::{TcpStream, lookup_host},
+    process::Command,
+    runtime::Handle,
+    time::timeout,
+};
 
 const LAN_TIMEOUT: Duration = Duration::from_millis(700);
-/// The first packet to a peer may have to wait for a path to be found.
-const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Machines named in the config may be anywhere, and on Tailscale the first
+/// packet may have to wait for a path to be found.
+const SLOW_TIMEOUT: Duration = Duration::from_secs(4);
 /// Local addresses asked at a time.
-const WORKERS: usize = 128;
+const MAX_ASKING: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Via {
+    Config,
     LocalNetwork,
     Tailscale,
 }
@@ -34,49 +42,60 @@ pub enum Via {
 #[derive(Clone, Debug)]
 pub struct Found {
     pub identity: Identity,
-    pub address: IpAddr,
+    pub address: String,
     pub via: Via,
-    /// Whether this Pyonji can talk to it.
-    pub compatible: bool,
+    /// `None` if this Pyonji can't talk to it.
+    pub sessions: Option<Vec<SessionInfo>>,
 }
 
-/// Servers as they are found. Ends when all have been, and stops looking when
-/// dropped.
-pub fn search() -> Receiver<Found> {
+/// Servers as they are found, at the `configured` addresses or anywhere near.
+/// Ends when all have been, and stops looking when dropped.
+pub fn search(configured: Vec<String>, runtime: &Handle) -> Receiver<Found> {
     let (found, results) = async_channel::unbounded();
-    thread::spawn(move || {
-        let (queue, addresses) = crossbeam_channel::unbounded();
-        for address in lan_addresses() {
-            _ = queue.send(address);
-        }
-        for _ in 0..WORKERS.min(addresses.len()) {
-            let (addresses, found) = (addresses.clone(), found.clone());
-            thread::spawn(move || {
-                while let Ok(address) = addresses.try_recv()
-                    && !found.is_closed()
-                {
-                    probe(address.into(), Via::LocalNetwork, LAN_TIMEOUT, &found);
-                }
-            });
-        }
-        for address in tailscale_peers() {
-            let found = found.clone();
-            thread::spawn(move || probe(address, Via::Tailscale, TAILSCALE_TIMEOUT, &found));
+    runtime.spawn(async move {
+        let ask = |address: String, via, limit| probe(address, via, limit, found.clone());
+        let configured = join_all(
+            configured
+                .into_iter()
+                .map(|address| ask(address, Via::Config, SLOW_TIMEOUT)),
+        );
+        let near = stream::iter(lan_addresses().into_iter().map(|address| {
+            ask(address.to_string(), Via::LocalNetwork, LAN_TIMEOUT)
+        }))
+        .buffer_unordered(MAX_ASKING)
+        .collect::<()>();
+        let peers = async {
+            let peers = tailscale_peers().await.into_iter();
+            join_all(peers.map(|address| ask(address.to_string(), Via::Tailscale, SLOW_TIMEOUT)))
+                .await
+        };
+        tokio::select! {
+            _ = async { tokio::join!(configured, near, peers) } => {}
+            () = found.closed() => {}
         }
     });
     results
 }
 
-fn probe(address: IpAddr, via: Via, timeout: Duration, found: &Sender<Found>) {
-    let answer = TcpStream::connect_timeout(&(address, DEFAULT_PORT).into(), timeout)
-        .and_then(|stream| transport::probe(stream, timeout));
-    if let Ok((identity, version)) = answer {
-        _ = found.send_blocking(Found {
-            identity,
-            address,
-            via,
-            compatible: version == PROTOCOL_VERSION,
-        });
+async fn probe(address: String, via: Via, limit: Duration, found: Sender<Found>) {
+    let Ok(candidates) = lookup_host(pyonji_server::with_default_port(&address)).await else {
+        return;
+    };
+    for candidate in candidates {
+        let Ok(Ok(stream)) = timeout(limit, TcpStream::connect(candidate)).await else {
+            continue;
+        };
+        if let Ok((identity, sessions)) = transport::probe(stream, limit).await {
+            _ = found
+                .send(Found {
+                    identity,
+                    address,
+                    via,
+                    sessions,
+                })
+                .await;
+            return;
+        }
     }
 }
 
@@ -113,32 +132,32 @@ fn neighbours(ip: Ipv4Addr, prefix: u8) -> impl Iterator<Item = Ipv4Addr> {
     (first + 1..first + size.max(2) - 1).map(Ipv4Addr::from_bits)
 }
 
-fn tailscale_peers() -> Vec<IpAddr> {
+async fn tailscale_peers() -> Vec<IpAddr> {
     // Only Linux puts it in the path for certain.
     const PROGRAMS: [&str; 3] = [
         "tailscale",
         r"C:\Program Files\Tailscale\tailscale.exe",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     ];
-    PROGRAMS
-        .iter()
-        .find_map(|program| {
-            let mut command = Command::new(program);
-            command
-                .args(["status", "--json"])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt as _;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                command.creation_flags(CREATE_NO_WINDOW);
-            }
-            let output = command.output().ok()?;
-            serde_json::from_slice(&output.stdout).ok()
-        })
-        .map(|status| online_peers(&status))
-        .unwrap_or_default()
+    for program in PROGRAMS {
+        let mut command = Command::new(program);
+        command
+            .args(["status", "--json"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(output) = command.output().await
+            && let Ok(status) = serde_json::from_slice(&output.stdout)
+        {
+            return online_peers(&status);
+        }
+    }
+    vec![]
 }
 
 /// One address for each peer that is online, from `tailscale status --json`.

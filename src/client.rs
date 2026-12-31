@@ -1,21 +1,20 @@
 //! The app's end of a connection to a server, on this machine or another.
 
-use std::{
-    io,
-    net::{TcpStream, ToSocketAddrs as _},
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::{Duration, Instant},
-};
+use std::{io, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use pyonji_protocol::{
     ClientMessage, ServerMessage, StateDir, TerminalColors,
-    transport::{self, Closer, PING_INTERVAL, Reader, Writer},
+    transport::{self, Reader, Writer},
+};
+use tokio::{
+    io::AsyncReadExt as _,
+    net::{TcpStream, lookup_host},
+    process::Command,
+    runtime::Handle,
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    task::AbortHandle,
+    time::{Instant, sleep, timeout},
 };
 
 use crate::profiling::Stamp;
@@ -57,36 +56,27 @@ pub enum Target {
 }
 
 impl Target {
-    pub fn is_local(&self) -> bool {
-        matches!(self, Self::Local { .. })
-    }
-
-    pub fn name(&self) -> &str {
+    async fn dial(&self) -> Result<(Reader, Writer)> {
         match self {
-            Self::Local { .. } => "local",
-            Self::Remote(server) => &server.name,
-        }
-    }
-
-    fn dial(&self) -> Result<(Reader, Writer)> {
-        match self {
-            Self::Local { listen } => dial_local(listen.as_deref()),
+            Self::Local { listen } => dial_local(listen.as_deref()).await,
             Self::Remote(server) => dial_remote(server)
+                .await
                 .with_context(|| format!("can't connect to {}", server.name)),
         }
     }
 }
 
-fn dial_remote(server: &RemoteServer) -> Result<(Reader, Writer)> {
+async fn dial_remote(server: &RemoteServer) -> Result<(Reader, Writer)> {
     let address = server.full_address();
     let mut failure = None;
     let mut refusal = None;
-    for candidate in address
-        .to_socket_addrs()
+    for candidate in lookup_host(&address)
+        .await
         .with_context(|| format!("can't find {address}"))?
     {
-        match TcpStream::connect_timeout(&candidate, CONNECT_TIMEOUT) {
-            Ok(stream) => match transport::connect(stream) {
+        let connecting = timeout(CONNECT_TIMEOUT, TcpStream::connect(candidate)).await;
+        match connecting.unwrap_or_else(|elapsed| Err(elapsed.into())) {
+            Ok(stream) => match transport::connect(stream).await {
                 Ok(connection) => return Ok(connection),
                 Err(error) => refusal = Some(error),
             },
@@ -103,12 +93,12 @@ fn dial_remote(server: &RemoteServer) -> Result<(Reader, Writer)> {
     )
 }
 
-fn dial_local(listen: Option<&str>) -> Result<(Reader, Writer)> {
+async fn dial_local(listen: Option<&str>) -> Result<(Reader, Writer)> {
     let state = StateDir::open()?;
-    let deadline = Instant::now() + START_TIMEOUT;
-    let mut started = false;
+    let connect = async || transport::connect(pyonji_server::connect_local(&state).await?).await;
+    let mut deadline = None;
     loop {
-        let error = match pyonji_server::connect_local(&state).and_then(transport::connect) {
+        let error = match connect().await {
             Ok(connection) => return Ok(connection),
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                 return Err(anyhow!(error).context(
@@ -120,10 +110,13 @@ fn dial_local(listen: Option<&str>) -> Result<(Reader, Writer)> {
             // long gone used to have.
             Err(error) => error,
         };
-        if !started {
-            start_server(&state, listen).context("failed to start the server")?;
-            started = true;
-        }
+        let Some(deadline) = deadline else {
+            deadline = Some(Instant::now() + START_TIMEOUT);
+            start_server(&state, listen)
+                .await
+                .context("failed to start the server")?;
+            continue;
+        };
         if Instant::now() > deadline {
             // Servers from before the current opening don't even say no.
             if let (Ok(None), Some(running)) = (state.lock(), state.running()) {
@@ -138,20 +131,26 @@ fn dial_local(listen: Option<&str>) -> Result<(Reader, Writer)> {
                 state.log_path().display()
             )));
         }
-        thread::sleep(Duration::from_millis(20));
+        // Another app is just starting one, and only that app is told when it
+        // is up.
+        sleep(Duration::from_millis(50)).await;
     }
 }
 
-/// Start this same program as a server that outlives it.
-fn start_server(state: &StateDir, listen: Option<&str>) -> Result<()> {
+/// Start this same program as a server that outlives it, and wait until it can
+/// be connected to.
+async fn start_server(state: &StateDir, listen: Option<&str>) -> Result<()> {
     let mut exe = std::env::current_exe()?;
     // Linux says so when an update has replaced the file since.
     if let Some(path) = exe.to_str().and_then(|path| path.strip_suffix(" (deleted)")) {
         exe = path.into();
     }
-    let mut child = pyonji_server::spawn(exe, state, listen)?;
-    // Only so it leaves no zombie should it end first.
-    thread::spawn(move || child.wait());
+    // Once dropped it goes on running, and is still collected when it ends.
+    let mut child = Command::from(pyonji_server::command(exe, state, listen)?).spawn()?;
+    if let Some(mut stdout) = child.stdout.take() {
+        // It says something when it is up, and closes this if it won't be.
+        _ = timeout(START_TIMEOUT, stdout.read_u8()).await;
+    }
     Ok(())
 }
 
@@ -159,6 +158,8 @@ pub enum Update {
     Message(ServerMessage, Stamp),
     /// The connection broke; it is being made again.
     Lost(String),
+    /// There has yet to be a connection; it is tried again.
+    Waiting(String),
     /// There never was a connection, and nothing more will come.
     Failed(anyhow::Error),
 }
@@ -166,154 +167,105 @@ pub enum Update {
 /// Where messages for the server go. While there is no connection they go
 /// nowhere: input meant for a screen that has since moved on is better lost
 /// than delivered late.
-pub type Outgoing = Sender<ClientMessage>;
+pub type Outgoing = UnboundedSender<ClientMessage>;
 
-/// Stays connected, reconnecting as needed, until dropped.
+/// Stays connected to a server, reconnecting as needed, until dropped.
 pub struct Connection {
-    pub target: Target,
     pub outgoing: Outgoing,
-    link: Arc<Link>,
-}
-
-#[derive(Default)]
-struct Link {
-    writer: Mutex<Option<Writer>>,
-    closer: Mutex<Option<Closer>>,
-    dropped: AtomicBool,
-}
-
-impl Link {
-    fn set(&self, writer: Option<Writer>) {
-        let closer = writer.as_ref().and_then(|writer| writer.closer().ok());
-        *self.closer.lock().unwrap_or_else(PoisonError::into_inner) = closer;
-        *self.writer.lock().unwrap_or_else(PoisonError::into_inner) = writer;
-        // Dropped while connecting: nobody is left to close it.
-        if self.dropped() {
-            self.close();
-        }
-    }
-
-    fn close(&self) {
-        let closer = self.closer.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(closer) = &*closer {
-            closer.close();
-        }
-    }
-
-    fn dropped(&self) -> bool {
-        self.dropped.load(Ordering::SeqCst)
-    }
-
-    fn send(&self, message: &ClientMessage) {
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(open) = &mut *writer
-            && open.write(message).is_err()
-        {
-            *writer = None;
-            drop(writer);
-            // The reading side notices and reconnects.
-            self.close();
-        }
-    }
+    task: AbortHandle,
 }
 
 impl Connection {
+    /// Gives up if the first attempt fails, unless `patient`.
     pub fn open(
         target: Target,
         colors: TerminalColors,
+        patient: bool,
+        runtime: &Handle,
     ) -> (Self, async_channel::Receiver<Update>) {
         let (updates_tx, updates) = async_channel::bounded(MAX_PENDING);
-        let (outgoing, messages) = crossbeam_channel::unbounded();
-        let link = Arc::<Link>::default();
-        thread::spawn({
-            let link = link.clone();
-            move || write_loop(&link, &messages)
+        let (outgoing, messages) = unbounded_channel();
+        let task = runtime.spawn(async move {
+            // Fails once nobody wants the updates any more.
+            _ = stay_connected(&target, colors, patient, messages, &updates_tx).await;
         });
-        thread::spawn({
-            let (target, link) = (target.clone(), link.clone());
-            move || read_loop(&target, colors, &link, &updates_tx)
-        });
-        let connection = Self {
-            target,
-            outgoing,
-            link,
-        };
-        (connection, updates)
+        let task = task.abort_handle();
+        (Self { outgoing, task }, updates)
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.link.dropped.store(true, Ordering::SeqCst);
-        self.link.close();
+        self.task.abort();
     }
 }
 
-fn write_loop(link: &Link, messages: &Receiver<ClientMessage>) {
-    while !link.dropped() {
-        match messages.recv_timeout(PING_INTERVAL) {
-            Ok(message) => link.send(&message),
-            Err(RecvTimeoutError::Timeout) => link.send(&ClientMessage::Ping),
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-    }
-}
-
-fn read_loop(
+async fn stay_connected(
     target: &Target,
     colors: TerminalColors,
-    link: &Link,
+    patient: bool,
+    mut messages: UnboundedReceiver<ClientMessage>,
     updates: &async_channel::Sender<Update>,
-) {
+) -> Result<(), async_channel::SendError<Update>> {
     const FIRST_DELAY: Duration = Duration::from_millis(250);
     const LAST_DELAY: Duration = Duration::from_secs(5);
     let mut connected = false;
     let mut delay = FIRST_DELAY;
-    while !link.dropped() {
-        let dialed = target.dial().and_then(|(reader, mut writer)| {
-            writer.write(&ClientMessage::Hello { colors })?;
+    loop {
+        let dialed = async {
+            let (reader, mut writer) = target.dial().await?;
+            writer.write(&ClientMessage::Hello { colors }).await?;
             Ok((reader, writer))
-        });
-        match dialed {
-            Ok((mut reader, writer)) => {
-                link.set(Some(writer));
+        };
+        match dialed.await {
+            Ok((mut reader, mut writer)) => {
                 connected = true;
                 delay = FIRST_DELAY;
-                let error = loop {
-                    match reader.read::<ServerMessage>() {
-                        Ok(message) => {
-                            let update = Update::Message(message, Stamp::now());
-                            if updates.send_blocking(update).is_err() {
-                                return;
-                            }
-                        }
-                        Err(error) => break error,
-                    }
+                // Meant for the connection before this one.
+                while messages.try_recv().is_ok() {}
+                let error = tokio::select! {
+                    error = receive(&mut reader, updates) => error?,
+                    error = send(&mut writer, &mut messages) => error,
                 };
-                link.set(None);
                 let reason = match error.kind() {
                     io::ErrorKind::UnexpectedEof => "the server went away".into(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                        "the server stopped answering".into()
-                    }
+                    io::ErrorKind::TimedOut => "the server stopped answering".into(),
                     _ => error.to_string(),
                 };
-                if link.dropped() || updates.send_blocking(Update::Lost(reason)).is_err() {
-                    return;
-                }
+                updates.send(Update::Lost(reason)).await?;
             }
-            Err(error) if !connected => {
-                _ = updates.send_blocking(Update::Failed(error));
-                return;
+            Err(error) if !connected && !patient => {
+                return updates.send(Update::Failed(error)).await;
             }
-            Err(_) => {}
+            Err(_) if connected => {}
+            Err(error) => updates.send(Update::Waiting(format!("{error:#}"))).await?,
         }
-        let until = Instant::now() + delay;
-        while Instant::now() < until && !link.dropped() {
-            thread::sleep(Duration::from_millis(50));
-        }
+        sleep(delay).await;
         delay = (delay * 2).min(LAST_DELAY);
     }
+}
+
+/// Until the connection breaks, which is what the error returned says.
+async fn receive(
+    reader: &mut Reader,
+    updates: &async_channel::Sender<Update>,
+) -> Result<io::Error, async_channel::SendError<Update>> {
+    loop {
+        match reader.read::<ServerMessage>().await {
+            Ok(message) => updates.send(Update::Message(message, Stamp::now())).await?,
+            Err(error) => return Ok(error),
+        }
+    }
+}
+
+async fn send(writer: &mut Writer, messages: &mut UnboundedReceiver<ClientMessage>) -> io::Error {
+    while let Some(message) = messages.recv().await {
+        if let Err(error) = writer.write(&message).await {
+            return error;
+        }
+    }
+    // Everyone who could send something is gone, but not the window.
+    std::future::pending().await
 }
 
 /// Input for one session, as the bytes a terminal sends for it.

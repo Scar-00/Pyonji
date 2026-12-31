@@ -5,15 +5,15 @@ use std::{
     ops::Range,
     path::PathBuf,
     process::Command,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    thread,
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use pyonji_protocol::{
-    ClientMessage, Layout, Program, Screen, ServerMessage, SessionInfo, TerminalColors,
+    ClientMessage, Layout, Program, Screen, ServerMessage, SessionInfo, SessionRef,
+    TerminalColors,
     transport::{Writer, encode},
 };
+use tokio::sync::Notify;
 
 use crate::{
     outbox::{Frame, Next, Outbox},
@@ -41,6 +41,8 @@ struct Session {
 struct Client {
     outbox: Arc<Outbox>,
     ids: BTreeSet<u64>,
+    /// The sessions it wants drawn.
+    watched: BTreeSet<u64>,
     /// The newest revision of the layout this client didn't make itself.
     /// Changes based on an older one would undo someone else's.
     foreign_revision: u64,
@@ -56,10 +58,15 @@ pub struct State {
     next_session: u64,
     revision: u64,
     layout: Layout,
+    /// The layout has changed since it was last written down.
+    unsaved: bool,
     colors: Option<TerminalColors>,
     /// Told to every client that connects.
     pub notice: Option<String>,
-    stopping: bool,
+    pub stopping: bool,
+    /// Something [`run`](crate::run) looks after has changed: whether there
+    /// is anyone or anything here, the layout, or `stopping`.
+    changed: Arc<Notify>,
 }
 
 /// The server's state, and every way it changes.
@@ -67,7 +74,7 @@ pub struct State {
 /// Whatever a client is told is queued while the state is locked, so all of
 /// them see changes in the order they happened.
 #[derive(Clone, Default)]
-pub struct Shared(Arc<(Mutex<State>, Condvar)>);
+pub struct Shared(Arc<Mutex<State>>);
 
 fn size(rows: u16, cols: u16) -> (NonZeroU16, NonZeroU16) {
     (
@@ -112,7 +119,9 @@ impl State {
 
     fn redraw(&self, session: u64) {
         for client in self.clients.values() {
-            client.outbox.redraw(session);
+            if client.watched.contains(&session) {
+                client.outbox.redraw(session);
+            }
         }
     }
 
@@ -186,12 +195,16 @@ impl State {
             })));
             return;
         }
-        layout.retain(|id| self.sessions.contains_key(&id));
+        // Only the clients know what other machines have.
+        layout.retain(|session| {
+            session.server.is_some() || self.sessions.contains_key(&session.id)
+        });
         if layout == self.layout {
             return;
         }
         self.revision += 1;
         self.layout = layout;
+        self.touch_layout();
         for (id, client) in &mut self.clients {
             if *id != author {
                 client.foreign_revision = self.revision;
@@ -206,6 +219,32 @@ impl State {
         );
     }
 
+    /// Take over what still holds of a layout from before this server.
+    pub fn restore_layout(&mut self, mut layout: Layout) {
+        layout.retain(|session| session.server.is_some());
+        self.layout = layout;
+    }
+
+    fn touch_layout(&mut self) {
+        self.unsaved = true;
+        self.changed.notify_one();
+    }
+
+    pub fn is_unsaved(&self) -> bool {
+        self.unsaved
+    }
+
+    pub fn unsaved_layout(&mut self) -> Option<Layout> {
+        std::mem::take(&mut self.unsaved).then(|| self.layout.clone())
+    }
+
+    fn session_infos(&self) -> Vec<SessionInfo> {
+        self.sessions
+            .iter()
+            .map(|(id, session)| session.info(*id))
+            .collect()
+    }
+
     /// The caller drops what this returns after letting go of the state:
     /// closing a Windows pseudoconsole waits for its output to be read, and
     /// whoever reads it waits for the state.
@@ -215,7 +254,8 @@ impl State {
         self.scroll_all_to_end(id);
         if session.is_some() || error.is_some() {
             // Clients take it out of their own layout the same way.
-            self.layout.retain(|other| other != id);
+            self.layout.retain(|other| *other != SessionRef::local(id));
+            self.touch_layout();
             self.broadcast(&ServerMessage::Closed { id, error }, None);
         }
         session
@@ -224,22 +264,20 @@ impl State {
 
 impl Shared {
     pub fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn stop(&self) {
-        self.lock().stopping = true;
-        self.0.1.notify_all();
+        let mut state = self.lock();
+        state.stopping = true;
+        state.changed.notify_one();
     }
 
-    /// Waits up to `timeout` for someone to stop the server.
-    pub fn stopped(&self, timeout: Duration) -> bool {
-        let (state, _) = self
-            .0
-            .1
-            .wait_timeout_while(self.lock(), timeout, |state| !state.stopping)
-            .unwrap_or_else(PoisonError::into_inner);
-        state.stopping
+    /// Resolves once something has [changed](State::changed) since the last
+    /// time it did.
+    pub async fn changed(&self) {
+        let changed = self.lock().changed.clone();
+        changed.notified().await;
     }
 
     pub fn close_everything(&self) {
@@ -249,11 +287,14 @@ impl Shared {
         }
     }
 
-    /// Add a client and start sending to it, beginning with everything it
-    /// needs to know.
-    pub fn join(&self, colors: TerminalColors, writer: Writer) -> io::Result<u64> {
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        self.lock().session_infos()
+    }
+
+    /// Add a client. The first thing in its outbox is everything it needs to
+    /// know.
+    pub fn join(&self, instance: u64, colors: TerminalColors) -> (u64, Arc<Outbox>) {
         let outbox = Arc::<Outbox>::default();
-        let closer = writer.closer()?;
         let mut state = self.lock();
         let id = state.next_client;
         state.next_client += 1;
@@ -264,43 +305,36 @@ impl Shared {
             Client {
                 outbox: outbox.clone(),
                 ids: BTreeSet::new(),
+                watched: BTreeSet::new(),
                 foreign_revision: revision,
                 scrolled: BTreeMap::new(),
             },
         );
         let ids = state.reserve_ids(id);
         outbox.push(Arc::new(encode(&ServerMessage::Welcome {
-            host: host_name(),
-            sessions: state
-                .sessions
-                .iter()
-                .map(|(id, session)| session.info(*id))
-                .collect(),
+            instance,
+            sessions: state.session_infos(),
             revision,
             layout: state.layout.clone(),
             ids,
             notice: state.notice.clone(),
         })));
-        for session in state.sessions.keys() {
-            outbox.redraw(*session);
-        }
-        drop(state);
-
-        let shared = self.clone();
-        thread::spawn(move || {
-            _ = shared.send_to(id, &outbox, writer);
-            // Wakes the thread reading from the client, which tidies up.
-            closer.close();
-        });
-        Ok(id)
+        state.changed.notify_one();
+        (id, outbox)
     }
 
-    fn send_to(&self, client: u64, outbox: &Outbox, mut writer: Writer) -> io::Result<()> {
+    /// Keep sending a client what is in its outbox. Ends only when that fails.
+    pub async fn send_to(
+        &self,
+        client: u64,
+        outbox: &Outbox,
+        writer: &mut Writer,
+    ) -> io::Result<()> {
         // What the client shows, once it has drawn all it was sent.
         let mut shown = HashMap::<u64, Screen>::new();
         loop {
-            match outbox.next() {
-                Next::Send(frame) => writer.write_frame(&frame)?,
+            match outbox.next().await {
+                Next::Send(frame) => writer.write_frame(&frame).await?,
                 Next::Draw(sessions) => {
                     for id in sessions {
                         // Only looking happens under the lock, so programs
@@ -313,20 +347,19 @@ impl Shared {
                         if let Some(update) = screen.diff(shown.get(&id)) {
                             let frame = encode(&ServerMessage::Draw { id, update });
                             outbox.sent_drawing(frame.len());
-                            writer.write_frame(&frame)?;
+                            writer.write_frame(&frame).await?;
                             shown.insert(id, screen);
                         }
                     }
                 }
-                Next::Closed => return Ok(()),
             }
         }
     }
 
     pub fn leave(&self, client: u64) {
-        if let Some(client) = self.lock().clients.remove(&client) {
-            client.outbox.close();
-        }
+        let mut state = self.lock();
+        state.clients.remove(&client);
+        state.changed.notify_one();
     }
 
     pub fn handle(&self, client: u64, message: ClientMessage) {
@@ -348,7 +381,9 @@ impl Shared {
                 let reserved = state
                     .clients
                     .get_mut(&client)
-                    .is_some_and(|client| client.ids.remove(&id));
+                    .is_some_and(|client| {
+                        client.ids.remove(&id) && client.watched.insert(id)
+                    });
                 if reserved {
                     self.create(state, client, id, (rows, cols), cwd, &program, env.as_deref());
                 }
@@ -397,6 +432,16 @@ impl Shared {
                         .push(Arc::new(encode(&ServerMessage::Copied { text })));
                 }
             }
+            ClientMessage::Watch(sessions) => {
+                let Some(client) = state.clients.get_mut(&client) else {
+                    return;
+                };
+                let watched = BTreeSet::from_iter(sessions);
+                for session in watched.difference(&client.watched) {
+                    client.outbox.redraw(*session);
+                }
+                client.watched = watched;
+            }
             ClientMessage::Drawn => {
                 if let Some(client) = state.clients.get(&client) {
                     client.outbox.drawn();
@@ -413,7 +458,7 @@ impl Shared {
                 // leave after being hung up on, or not leave at all.
                 if let Some(mut session) = state.close(id, None) {
                     session.pty.kill();
-                    thread::spawn(move || drop(session));
+                    tokio::task::spawn_blocking(move || drop(session));
                 }
             }
             ClientMessage::SetLayout { base, layout } => state.set_layout(client, base, layout),
@@ -421,11 +466,6 @@ impl Shared {
                 let ids = state.reserve_ids(client);
                 if let Some(client) = state.clients.get(&client) {
                     client.outbox.push(Arc::new(encode(&ServerMessage::Ids(ids))));
-                }
-            }
-            ClientMessage::Ping => {
-                if let Some(client) = state.clients.get(&client) {
-                    client.outbox.push(Arc::new(encode(&ServerMessage::Pong)));
                 }
             }
         }

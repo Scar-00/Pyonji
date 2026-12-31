@@ -42,7 +42,7 @@ use ui::{PyTheme as _, Theme};
 use std::path::Path;
 use std::{array, path::PathBuf, sync::Arc};
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use async_channel::{Receiver, Sender};
 use clap::Parser;
 use gpui::{prelude::*, *};
@@ -86,8 +86,8 @@ actions!([
 struct Cli {
     /// Directory to open a session in.
     path: Option<PathBuf>,
-    /// Show the sessions of this server: a name from the config's `servers`,
-    /// or an address.
+    /// Open a session on this server: a name from the config's `servers`, or
+    /// an address.
     #[arg(long, value_name = "SERVER")]
     connect: Option<String>,
     /// Only run the server that keeps this machine's sessions. The app
@@ -446,11 +446,7 @@ impl Pyonji {
                 if let Err(e) = config::load(this, window, cx) {
                     window.dispatch_action(Box::new(PushError::new(e)), cx);
                 }
-                let name = this.cli.connect.clone();
-                if let Err(error) = this.connect(name.as_deref(), window, cx) {
-                    window.dispatch_action(Box::new(PushError::new(error)), cx);
-                    this.connect(None, window, cx).log();
-                }
+                this.connect_local(window, cx);
             });
         })
         .detach()
@@ -1057,38 +1053,51 @@ impl Pyonji {
             Some(slot) if slot < self.tabs.len() => slot,
             _ => return Err(anyhow!("tab index out of range")),
         };
-        let id = self.start_shell(dir, cx)?;
+        // A split is on the machine of the pane it splits, but a directory
+        // given without one is on this machine.
+        let beside = parent.or_else(|| {
+            let tab = self.tabs[slot].as_ref().filter(|_| dir.is_none());
+            tab.and_then(TerminalTab::active_session)
+        });
+        let host = beside.map_or(HostId::LOCAL, |session| session.host);
+        let id = self.start_shell(host, dir, cx)?;
         self.place_session(id, slot, parent, cx)
     }
 
     /// Start a shell that has yet to be placed in a tab.
-    fn start_shell(&mut self, dir: Option<&Path>, cx: &Context<Self>) -> Result<SessionId> {
+    fn start_shell(
+        &mut self,
+        host: HostId,
+        dir: Option<&Path>,
+        cx: &Context<Self>,
+    ) -> Result<SessionId> {
         // Settings about this machine mean nothing to another.
-        let local = self.workspace.is_local();
+        let local = host == HostId::LOCAL;
         let dir = dir.or(self.default_cwd.as_deref().filter(|_| local));
         let dir = match dir {
             Some(dir) if local => Some(dir.absolutize()?.into_owned()),
             dir => dir.map(Path::to_path_buf),
         };
         let program = Program::Shell(self.desired_shell.clone());
-        self.start_session(dir.as_deref(), program, cx)
+        self.start_session(host, dir.as_deref(), program, cx)
     }
 
     fn start_session(
         &mut self,
+        host: HostId,
         dir: Option<&Path>,
         program: Program,
         cx: &Context<Self>,
     ) -> Result<SessionId> {
         let terminal = self.terminal.read(cx);
         let (rows, cols) = (terminal.rows.max(1), terminal.cols.max(1));
-        let env = self.workspace.is_local().then(|| {
+        let env = (host == HostId::LOCAL).then(|| {
             std::env::vars_os()
                 .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
                 .collect()
         });
         self.session_manager
-            .create_session(rows, cols, dir, program, env)
+            .create_session(host, rows, cols, dir, program, env)
     }
 
     fn place_session(
@@ -1134,7 +1143,7 @@ impl Pyonji {
             user: connection.user_name.clone(),
             host: connection.ip.to_string(),
         };
-        let id = self.start_session(None, program, cx)?;
+        let id = self.start_session(HostId::LOCAL, None, program, cx)?;
         self.place_session(id, slot, parent, cx)
     }
 
@@ -1144,10 +1153,9 @@ impl Pyonji {
         cx: &mut Context<Self>,
     ) -> Result<SessionId> {
         let current = self.current_tab.ok_or_else(|| anyhow!("no active tab"))?;
-        if self.active_session().is_none() {
-            return Err(anyhow!("no active session to split"));
-        }
-        let id = self.start_shell(None, cx)?;
+        let active = self.active_session().context("no active session to split")?;
+        // On the same machine as what it splits.
+        let id = self.start_shell(active.host, None, cx)?;
         let placed = self.tabs[current]
             .as_mut()
             .is_some_and(|tab| tab.split_active(direction, id));
@@ -1263,7 +1271,7 @@ impl Pyonji {
             return false;
         }
         if self.tabs[tab].is_none() {
-            let id = match self.start_shell(None, cx) {
+            let id = match self.start_shell(HostId::LOCAL, None, cx) {
                 Ok(id) => id,
                 Err(error) => {
                     tracing::error!(error = ?error, "failed to create tab session");

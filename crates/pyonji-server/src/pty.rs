@@ -1,9 +1,6 @@
 //! A program running on a pseudo-terminal.
 
-use std::{
-    io::{Read as _, Write},
-    path::Path,
-};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use async_channel::Sender;
@@ -11,9 +8,10 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use pyonji_protocol::Program;
 
 pub struct Pty {
-    master: Box<dyn MasterPty>,
+    master: Box<dyn MasterPty + Send>,
     writer: Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    _io: io::Tasks,
 }
 
 pub struct Spec<'a> {
@@ -27,10 +25,11 @@ pub struct Spec<'a> {
 
 impl Pty {
     /// `output` gets what the program prints and `exit` is called when it is
-    /// over, possibly twice. Both run on threads of their own.
+    /// over, possibly twice. Neither is called before this returns, unless
+    /// from another thread.
     pub fn spawn(
         spec: &Spec<'_>,
-        mut output: impl FnMut(&[u8]) + Send + 'static,
+        output: impl FnMut(&[u8]) + Send + 'static,
         exit: impl Fn() + Clone + Send + 'static,
     ) -> Result<Self> {
         let pair = native_pty_system()
@@ -58,43 +57,23 @@ impl Pty {
         Self::set_session_env(&mut cmd, spec.env);
 
         let name = cmd.get_argv()[0].to_string_lossy().into_owned();
-        let mut child = pair
+        let child = pair
             .slave
             .spawn_command(cmd)
             .with_context(|| format!("failed to start {name}"))?;
         drop(pair.slave);
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .context("failed to clone PTY reader")?;
-        let writer = pair
-            .master
-            .take_writer()
-            .context("failed to take PTY writer")?;
         let killer = child.clone_killer();
-
-        std::thread::spawn({
-            let exit = exit.clone();
-            move || {
-                _ = child.wait();
-                exit();
-            }
-        });
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 32 * 1024];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break exit(),
-                    Ok(n) => output(&buf[..n]),
-                }
-            }
-        });
+        // Keeps input in order without dropping any when the program doesn't
+        // read it.
+        let (writer, input) = async_channel::unbounded();
+        let io = io::start(&*pair.master, child, input, output, exit)?;
 
         Ok(Self {
             master: pair.master,
-            writer: Self::spawn_writer(writer),
+            writer,
             killer,
+            _io: io,
         })
     }
 
@@ -105,19 +84,6 @@ impl Pty {
             pixel_width: 0,
             pixel_height: 0,
         }
-    }
-
-    fn spawn_writer(mut writer: Box<dyn Write + Send>) -> Sender<Vec<u8>> {
-        // Keep input ordered without dropping bytes when the PTY stops reading.
-        let (tx, rx) = async_channel::unbounded::<Vec<u8>>();
-        std::thread::spawn(move || {
-            while let Ok(buf) = rx.recv_blocking() {
-                if writer.write_all(&buf).is_err() {
-                    break;
-                }
-            }
-        });
-        tx
     }
 
     /// Queue shared with what clients type, so replies to terminal queries
@@ -194,6 +160,188 @@ impl Pty {
             .as_deref()
             .and_then(|shell| Path::new(shell).file_name())
             .map_or_else(|| fallback.into(), |name| name.to_string_lossy().into_owned())
+    }
+}
+
+/// Everything a terminal waits for, without a thread for any of it.
+#[cfg(unix)]
+mod io {
+    use std::{
+        fs::File,
+        io::{self, Read as _, Write as _},
+        os::fd::{AsRawFd as _, BorrowedFd},
+        sync::Arc,
+    };
+
+    use anyhow::{Context as _, Result};
+    use async_channel::Receiver;
+    use portable_pty::{Child, MasterPty};
+    use tokio::{
+        io::unix::AsyncFd,
+        signal::unix::{Signal, SignalKind, signal},
+        task::{AbortHandle, coop::consume_budget},
+    };
+
+    /// Reading and writing end with this, which lets go of the terminal and
+    /// so hangs up on whatever still runs on it.
+    pub struct Tasks([AbortHandle; 2]);
+
+    impl Drop for Tasks {
+        fn drop(&mut self) {
+            for task in &self.0 {
+                task.abort();
+            }
+        }
+    }
+
+    pub fn start(
+        master: &dyn MasterPty,
+        child: Box<dyn Child + Send + Sync>,
+        input: Receiver<Vec<u8>>,
+        output: impl FnMut(&[u8]) + Send + 'static,
+        exit: impl Fn() + Clone + Send + 'static,
+    ) -> Result<Tasks> {
+        // Before the first look at the child, so its end can't be missed.
+        let ended = signal(SignalKind::child()).context("failed to watch for programs ending")?;
+        tokio::spawn(wait(child, ended, exit.clone()));
+        let master = Arc::new(open(master).context("failed to open the PTY")?);
+        let reading = tokio::spawn({
+            let master = master.clone();
+            async move {
+                read(&master, output).await;
+                exit();
+            }
+        });
+        let writing = tokio::spawn(async move { _ = write(&master, input).await });
+        Ok(Tasks([reading.abort_handle(), writing.abort_handle()]))
+    }
+
+    fn open(master: &dyn MasterPty) -> io::Result<AsyncFd<File>> {
+        let fd = master.as_raw_fd().ok_or(io::ErrorKind::Unsupported)?;
+        // SAFETY: `master` keeps it open for the duration of this call.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        // SAFETY: only gets and sets the flags of a descriptor that is open.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            if flags == -1
+                || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        register(File::from(fd))
+    }
+
+    pub(super) fn register(file: File) -> io::Result<AsyncFd<File>> {
+        // SAFETY: a file keeps the one descriptor it owns for as long as it
+        // lives, and the result only ever lends it out.
+        Ok(unsafe { AsyncFd::register(file) }?)
+    }
+
+    /// Also collects the child, so none is left behind as a zombie.
+    async fn wait(mut child: Box<dyn Child + Send + Sync>, mut ended: Signal, exit: impl Fn()) {
+        // The signal comes for any child, and once for several.
+        while matches!(child.try_wait(), Ok(None)) {
+            ended.recv().await;
+        }
+        exit();
+    }
+
+    /// Until the last program on the terminal is gone.
+    async fn read(master: &AsyncFd<File>, mut output: impl FnMut(&[u8])) {
+        let mut buffer = vec![0; 32 << 10];
+        loop {
+            let Ok(mut ready) = master.readable().await else {
+                return;
+            };
+            match ready.try_io(|master| master.get_ref().read(&mut buffer)) {
+                Ok(Ok(0)) => return,
+                Ok(Ok(len)) => output(&buffer[..len]),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                // Linux says so once no program has it open any more.
+                Ok(Err(_)) => return,
+                Err(_would_block) => {}
+            }
+            // Others get their turn however much there is to read.
+            consume_budget().await;
+        }
+    }
+
+    pub(super) async fn write(
+        master: &AsyncFd<File>,
+        input: Receiver<Vec<u8>>,
+    ) -> io::Result<()> {
+        while let Ok(data) = input.recv().await {
+            let mut rest = &data[..];
+            while !rest.is_empty() {
+                let mut ready = master.writable().await?;
+                match ready.try_io(|master| master.get_ref().write(rest)) {
+                    Ok(Ok(len)) => rest = &rest[len..],
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Ok(Err(error)) => return Err(error),
+                    Err(_would_block) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Windows only offers its pseudoconsoles and processes to threads that wait
+/// for them. They sleep until there is something.
+#[cfg(windows)]
+mod io {
+    use std::{
+        io::{Read as _, Write},
+        thread,
+    };
+
+    use anyhow::{Context as _, Result};
+    use async_channel::Receiver;
+    use portable_pty::{Child, MasterPty};
+
+    /// The threads end by themselves once the terminal is closed.
+    pub struct Tasks;
+
+    pub fn start(
+        master: &dyn MasterPty,
+        mut child: Box<dyn Child + Send + Sync>,
+        input: Receiver<Vec<u8>>,
+        mut output: impl FnMut(&[u8]) + Send + 'static,
+        exit: impl Fn() + Clone + Send + 'static,
+    ) -> Result<Tasks> {
+        let mut reader = master
+            .try_clone_reader()
+            .context("failed to clone PTY reader")?;
+        let writer = master.take_writer().context("failed to take PTY writer")?;
+        thread::spawn({
+            let exit = exit.clone();
+            move || {
+                _ = child.wait();
+                exit();
+            }
+        });
+        thread::spawn(move || {
+            let mut buffer = vec![0; 32 << 10];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break exit(),
+                    Ok(len) => output(&buffer[..len]),
+                }
+            }
+        });
+        spawn_writer(writer, input);
+        Ok(Tasks)
+    }
+
+    pub(super) fn spawn_writer(mut writer: Box<dyn Write + Send>, input: Receiver<Vec<u8>>) {
+        thread::spawn(move || {
+            while let Ok(data) = input.recv_blocking() {
+                if writer.write_all(&data).is_err() {
+                    break;
+                }
+            }
+        });
     }
 }
 
@@ -301,90 +449,51 @@ mod windows_env {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io,
-        sync::mpsc::{self, Receiver, Sender},
-        time::Duration,
-    };
 
-    struct BlockingWriter {
-        started: Sender<()>,
-        release: Receiver<()>,
-        finished: Sender<Vec<u8>>,
-        bytes: Vec<u8>,
+    /// A terminal nobody is reading what is written to.
+    #[cfg(unix)]
+    fn full_pipe() -> (tokio::io::unix::AsyncFd<std::fs::File>, std::fs::File) {
+        use std::os::fd::OwnedFd;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        (io::register(OwnedFd::from(ours).into()).unwrap(), OwnedFd::from(theirs).into())
     }
 
-    impl Write for BlockingWriter {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.bytes.is_empty() {
-                self.started.send(()).unwrap();
-                self.release.recv().unwrap();
-            }
-            // Force write_all to retry partial writes.
-            let len = buf.len().min(2);
-            self.bytes.extend_from_slice(&buf[..len]);
-            Ok(len)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Drop for BlockingWriter {
-        fn drop(&mut self) {
-            let _ = self.finished.send(std::mem::take(&mut self.bytes));
-        }
-    }
-
-    #[test]
-    fn blocked_writer_preserves_queued_input_and_drains_on_close() {
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let (finished_tx, finished_rx) = mpsc::channel();
-        let tx = Pty::spawn_writer(Box::new(BlockingWriter {
-            started: started_tx,
-            release: release_rx,
-            finished: finished_tx,
-            bytes: Vec::new(),
-        }));
-
-        assert_eq!(tx.force_send(b"first".to_vec()).unwrap(), None);
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-
-        // Input must enqueue immediately even while the writer is blocked.
-        assert_eq!(tx.force_send(b"second".to_vec()).unwrap(), None);
-        assert_eq!(tx.force_send(b"third".to_vec()).unwrap(), None);
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn input_waits_in_order_for_a_program_that_reads_late() {
+        use std::io::Read as _;
+        let (terminal, mut program) = full_pipe();
+        let (tx, rx) = async_channel::unbounded();
+        let writing = tokio::spawn(async move { io::write(&terminal, rx).await });
+        // More than fits in between.
+        let first = vec![b'x'; 4 << 20];
+        tx.force_send(first.clone()).unwrap();
+        tokio::task::yield_now().await;
+        // Input must enqueue immediately even while the writer waits.
         for byte in 0..=u8::MAX {
-            assert_eq!(tx.force_send(vec![byte]).unwrap(), None);
+            tx.force_send(vec![byte]).unwrap();
         }
+        assert!(!writing.is_finished());
         drop(tx);
-        release_tx.send(()).unwrap();
-
-        let mut expected = b"firstsecondthird".to_vec();
-        expected.extend(0..=u8::MAX);
-        assert_eq!(
-            finished_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            expected
-        );
+        let received = tokio::task::spawn_blocking(move || {
+            let mut received = vec![];
+            program.read_to_end(&mut received).unwrap();
+            received
+        });
+        writing.await.unwrap().unwrap();
+        let expected = [first, (0..=u8::MAX).collect()].concat();
+        assert!(received.await.unwrap() == expected);
     }
 
-    struct FailingWriter(Sender<()>);
-
-    impl Write for FailingWriter {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::BrokenPipe.into())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Drop for FailingWriter {
-        fn drop(&mut self) {
-            let _ = self.0.send(());
-        }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writing_ends_with_the_terminal() {
+        let (terminal, program) = full_pipe();
+        let (tx, rx) = async_channel::unbounded();
+        drop(program);
+        tx.force_send(b"input".to_vec()).unwrap();
+        assert!(io::write(&terminal, rx).await.is_err());
     }
 
     #[test]
@@ -449,15 +558,5 @@ mod tests {
             vars,
             [("Path", "C:\\bin;D:\\x"), ("EMPTY", ""), ("A", "b=c")]
         );
-    }
-
-    #[test]
-    fn writer_exits_on_write_error_while_sender_is_alive() {
-        let (finished_tx, finished_rx) = mpsc::channel();
-        let tx = Pty::spawn_writer(Box::new(FailingWriter(finished_tx)));
-
-        tx.force_send(b"input".to_vec()).unwrap();
-        finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        drop(tx);
     }
 }

@@ -66,16 +66,16 @@
 ---@field active_session ?integer Session id of the focused pane.
 ---@field tab_count integer Number of non-empty tabs.
 ---@field detached_sessions integer[] Ids of detached (hidden) sessions.
----@field server ?string Name of the server whose sessions are shown; nil for this machine's own.
+---@field server ?string Name of the other machine the focused session is on; nil when it is on this one.
 ---@field ssh_sessions SshSession[] SSH targets from the config.
 ---@field sessions table<integer, table<integer, integer>> Session ids of each tab's panes, by tab.
 ---@field bind BindFn Run `action` when the key sequence `binding` is pressed.
 ---@field register fun(self: Pyonji, name: string, action: function) Add `action` to the command palette as `name`.
 ---@field config fun(self: Pyonji, config: Config) Apply settings: font, size, cwd, SSH targets.
----@field connect fun(self: Pyonji?, name: string?) Show the sessions of a server from `servers` or at an address, or this machine's own if none is given.
+---@field connect fun(self: Pyonji?, name: string?, place: ("tab" | "split")?) Open a session on a server from `servers` or at an address, or on this machine if none is given.
 ---@field open_palette fun(self: Pyonji?) Command palette: filter, pick, run.
 ---@field open_sessions fun(self: Pyonji?) List running and detached sessions to switch to.
----@field open_servers fun(self: Pyonji?) Find servers nearby and connect to one.
+---@field open_servers fun(self: Pyonji?) Open a session on another machine, or one it already has.
 ---@field open_detached fun(self: Pyonji?) List hidden sessions to attach again.
 ---@field open_releases fun(self: Pyonji?) Check GitHub for a newer Pyonji build.
 ---@field open_opener fun(self: Pyonji?) Pick a file or directory to open in a new session.

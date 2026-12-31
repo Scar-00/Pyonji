@@ -47,6 +47,8 @@ pub fn init(cx: &mut App) {
 struct Entry {
     id: SessionId,
     title: String,
+    /// The other machine it is on.
+    machine: Option<String>,
     tab: Option<usize>,
     /// The session taking input now, so switching to it would do nothing.
     current: bool,
@@ -118,6 +120,7 @@ impl SessionsView {
 
     fn entries(&self, cx: &App) -> Vec<Entry> {
         let py = util::read!(self.pyonji, cx);
+        let machine = |id: SessionId| py.workspace.remote_name(id.host).map(str::to_owned);
         let mut entries = py
             .detached_sessions
             .iter()
@@ -126,6 +129,7 @@ impl SessionsView {
                 Some(Entry {
                     id: *id,
                     title: session.title().to_string(),
+                    machine: machine(*id),
                     tab: None,
                     current: false,
                 })
@@ -140,6 +144,7 @@ impl SessionsView {
                     Some(Entry {
                         id,
                         title: session.title().to_string(),
+                        machine: machine(id),
                         tab: Some(index),
                         current: Some(id) == active,
                     })
@@ -157,6 +162,10 @@ impl SessionsView {
                 query.is_empty()
                     || entry.title.to_lowercase().contains(&query)
                     || entry.id.to_string().contains(&query)
+                    || entry
+                        .machine
+                        .as_ref()
+                        .is_some_and(|machine| machine.to_lowercase().contains(&query))
             })
             .collect()
     }
@@ -362,6 +371,9 @@ impl SessionsView {
                                             .clone(),
                                     )
                                     .child(format!("ID {id}"))
+                                    .when_some(entry.machine.clone(), |this, machine| {
+                                        this.child("·").child(format!("on {machine}"))
+                                    })
                                     .child("·")
                                     .when(!self.detached_only || entry.tab.is_some(), |this| {
                                         this.child(

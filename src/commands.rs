@@ -1,7 +1,6 @@
 use std::{collections::HashSet, ops::Range, rc::Rc, str::FromStr};
 
 use gpui::{Context, Window};
-use pyonji_protocol::ClientMessage;
 use nucleo_matcher::{Config as MatchConfig, Matcher, Utf32Str};
 
 use crate::{
@@ -12,6 +11,7 @@ use crate::{
     client::RemoteServer,
     terminal::SessionId,
     ui::{OverlayScreen, StatusBarMode},
+    workspace::Place,
 };
 
 pub type Runner = Rc<dyn Fn(&[String], &mut Pyonji, &mut Window, &mut Context<Pyonji>)>;
@@ -443,7 +443,7 @@ fn builtins() -> Vec<Command> {
             Origin::Sessions,
             "Open a file or a directory in a new session",
             |_, py: &mut Pyonji, window: &mut Window, cx: &mut Context<Pyonji>| {
-                py.open_opener(window, cx);
+                open(OverlayScreen::Opener, py, window, cx);
             },
         ),
         Command::new(
@@ -468,7 +468,7 @@ fn builtins() -> Vec<Command> {
             "servers",
             [],
             Origin::Remote,
-            "Find Pyonji servers nearby and connect to one",
+            "Open a session on another machine, or one it already has",
             |_, py: &mut Pyonji, window: &mut Window, cx: &mut Context<Pyonji>| {
                 open(OverlayScreen::Servers, py, window, cx);
             },
@@ -515,8 +515,7 @@ fn builtins() -> Vec<Command> {
                 let Some(id) = session_id(args.first()).or_else(|| py.active_session()) else {
                     return;
                 };
-                py.session_manager.send(ClientMessage::Kill { id: id.0 });
-                py.close_session(id, cx);
+                py.end_session(id, cx);
             },
         ),
         Command::new(
@@ -589,7 +588,7 @@ fn from_servers(servers: &[RemoteServer]) -> Vec<Command> {
             Origin::Remote,
             summary,
             move |_, py: &mut Pyonji, window: &mut Window, cx: &mut Context<Pyonji>| {
-                if let Err(error) = py.connect(Some(&target), window, cx) {
+                if let Err(error) = py.open_on_named(Some(&target), Place::Tab, window, cx) {
                     window.dispatch_action(Box::new(crate::PushError::new(error)), cx);
                 }
             },
@@ -597,10 +596,10 @@ fn from_servers(servers: &[RemoteServer]) -> Vec<Command> {
     };
     let mut commands: Vec<_> = servers
         .iter()
-        .map(|server| command(&server.name, format!("Show the sessions on {}", server.name)))
+        .map(|server| command(&server.name, format!("Open a session on {}", server.name)))
         .collect();
     if !commands.is_empty() {
-        commands.push(command("local", "Show the sessions on this machine".into()));
+        commands.push(command("local", "Open a session on this machine".into()));
     }
     commands
 }
