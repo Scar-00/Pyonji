@@ -1,7 +1,8 @@
 pub mod manager;
 mod selection;
 use crate::profiling::Stamp;
-use crate::pty::Pty;
+use crate::client::SessionInput;
+use pyonji_protocol::{ClientMessage, PaneLayout, TabLayout};
 use gpui::{KeyDownEvent, Modifiers, MouseButton};
 pub use manager::*;
 pub use selection::Selection;
@@ -298,6 +299,44 @@ impl Pane {
         }
     }
 
+    fn to_layout(&self) -> PaneLayout {
+        match self {
+            Self::Leaf { session } => PaneLayout::Leaf(session.0),
+            Self::Split {
+                direction,
+                ratio_per_mille,
+                first,
+                second,
+            } => PaneLayout::Split {
+                horizontal: *direction == SplitDirection::Horizontal,
+                ratio_per_mille: *ratio_per_mille,
+                first: Box::new(first.to_layout()),
+                second: Box::new(second.to_layout()),
+            },
+        }
+    }
+
+    fn from_layout(layout: &PaneLayout) -> Self {
+        match layout {
+            PaneLayout::Leaf(id) => Self::new(SessionId(*id)),
+            PaneLayout::Split {
+                horizontal,
+                ratio_per_mille,
+                first,
+                second,
+            } => Self::Split {
+                direction: if *horizontal {
+                    SplitDirection::Horizontal
+                } else {
+                    SplitDirection::Vertical
+                },
+                ratio_per_mille: *ratio_per_mille,
+                first: Box::new(Self::from_layout(first)),
+                second: Box::new(Self::from_layout(second)),
+            },
+        }
+    }
+
     fn collect_sessions(&self, sessions: &mut Vec<SessionId>) {
         match self {
             Self::Leaf { session, .. } => sessions.push(*session),
@@ -359,6 +398,25 @@ impl Tab {
             active_session: Some(session),
             focused: false,
         }
+    }
+
+    pub fn to_layout(&self) -> Option<TabLayout> {
+        Some(TabLayout {
+            root: self.root.as_ref()?.to_layout(),
+            active: self.active_session?.0,
+            focused: self.focused,
+        })
+    }
+
+    pub fn from_layout(layout: &TabLayout) -> Self {
+        let mut tab = Self {
+            root: Some(Pane::from_layout(&layout.root)),
+            active_session: Some(SessionId(layout.root.first_session())),
+            focused: false,
+        };
+        tab.set_active_session(SessionId(layout.active));
+        tab.set_focused(layout.focused);
+        tab
     }
 
     pub fn active_session(&self) -> Option<SessionId> {
@@ -612,9 +670,8 @@ fn ratio_from_first_size(first_size: u16, total: u16) -> u16 {
 }
 
 pub struct TerminalSession {
-    pub _id: SessionId,
-    pub pty: Pty,
-    pub vt: vt100::Parser<CB>,
+    pub input: SessionInput,
+    pub vt: vt100::Parser,
     title: String,
     custom_title: Option<String>,
     pub mouse_pressed_button: Option<MouseButton>,
@@ -651,6 +708,19 @@ fn csi_modifier(mods: &Modifiers) -> Option<u8> {
 }
 
 impl TerminalSession {
+    pub fn new(input: SessionInput, vt: vt100::Parser, title: String) -> Self {
+        Self {
+            input,
+            vt,
+            title,
+            custom_title: None,
+            mouse_pressed_button: None,
+            last_mouse_cell: None,
+            selection: None,
+            input_stamp: Cell::new(None),
+        }
+    }
+
     pub fn uses_local_scrollback(&self) -> bool {
         let screen = self.vt.screen();
         !screen.alternate_screen() && screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None
@@ -704,7 +774,7 @@ impl TerminalSession {
         // still encodes the modifier (e.g. `ctrl-up` -> `\x1b[1;5A`).
         if mods.control && !mods.alt {
             if let Some(byte) = control_key_byte(key) {
-                self.pty.add_bytes([byte]);
+                self.input.add_bytes([byte]);
                 return true;
             }
             if key == "space" {
@@ -717,142 +787,142 @@ impl TerminalSession {
         let app_cursor = self.vt.screen().application_cursor();
         match key {
             "escape" => {
-                self.pty.add_bytes([0x1b]);
+                self.input.add_bytes([0x1b]);
                 true
             }
             "enter" => {
-                self.pty.add_bytes(b"\r");
+                self.input.add_bytes(b"\r");
                 true
             }
             "backspace" => {
-                self.pty.add_bytes([0x7f]);
+                self.input.add_bytes([0x7f]);
                 true
             }
             "tab" => {
                 if mods.shift {
-                    self.pty.add_bytes(b"\x1b[Z");
+                    self.input.add_bytes(b"\x1b[Z");
                 } else {
-                    self.pty.add_bytes(b"\t");
+                    self.input.add_bytes(b"\t");
                 }
                 true
             }
             "space" => {
                 if mods.alt {
-                    self.pty.add_bytes([0x1b]);
+                    self.input.add_bytes([0x1b]);
                 }
-                self.pty.add_bytes(b" ");
+                self.input.add_bytes(b" ");
                 true
             }
             "up" => {
-                self.pty.add_cursor_key(csi, b'A', app_cursor);
+                self.input.add_cursor_key(csi, b'A', app_cursor);
                 true
             }
             "down" => {
-                self.pty.add_cursor_key(csi, b'B', app_cursor);
+                self.input.add_cursor_key(csi, b'B', app_cursor);
                 true
             }
             "right" => {
-                self.pty.add_cursor_key(csi, b'C', app_cursor);
+                self.input.add_cursor_key(csi, b'C', app_cursor);
                 true
             }
             "left" => {
-                self.pty.add_cursor_key(csi, b'D', app_cursor);
+                self.input.add_cursor_key(csi, b'D', app_cursor);
                 true
             }
             "home" => {
-                self.pty.add_csi_key(csi, b'H');
+                self.input.add_csi_key(csi, b'H');
                 true
             }
             "end" => {
-                self.pty.add_csi_key(csi, b'F');
+                self.input.add_csi_key(csi, b'F');
                 true
             }
             "insert" => {
-                self.pty.add_csi_tilde(csi, 2);
+                self.input.add_csi_tilde(csi, 2);
                 true
             }
             "delete" => {
-                self.pty.add_csi_tilde(csi, 3);
+                self.input.add_csi_tilde(csi, 3);
                 true
             }
             "pageup" => {
-                self.pty.add_csi_tilde(csi, 5);
+                self.input.add_csi_tilde(csi, 5);
                 true
             }
             "pagedown" => {
-                self.pty.add_csi_tilde(csi, 6);
+                self.input.add_csi_tilde(csi, 6);
                 true
             }
             "f1" => {
                 if let Some(m) = csi {
-                    self.pty.add_bytes(format!("\x1b[1;{m}P").as_bytes());
+                    self.input.add_bytes(format!("\x1b[1;{m}P").as_bytes());
                 } else {
-                    self.pty.add_bytes(b"\x1bOP");
+                    self.input.add_bytes(b"\x1bOP");
                 }
                 true
             }
             "f2" => {
                 if let Some(m) = csi {
-                    self.pty.add_bytes(format!("\x1b[1;{m}Q").as_bytes());
+                    self.input.add_bytes(format!("\x1b[1;{m}Q").as_bytes());
                 } else {
-                    self.pty.add_bytes(b"\x1bOQ");
+                    self.input.add_bytes(b"\x1bOQ");
                 }
                 true
             }
             "f3" => {
                 if let Some(m) = csi {
-                    self.pty.add_bytes(format!("\x1b[1;{m}R").as_bytes());
+                    self.input.add_bytes(format!("\x1b[1;{m}R").as_bytes());
                 } else {
-                    self.pty.add_bytes(b"\x1bOR");
+                    self.input.add_bytes(b"\x1bOR");
                 }
                 true
             }
             "f4" => {
                 if let Some(m) = csi {
-                    self.pty.add_bytes(format!("\x1b[1;{m}S").as_bytes());
+                    self.input.add_bytes(format!("\x1b[1;{m}S").as_bytes());
                 } else {
-                    self.pty.add_bytes(b"\x1bOS");
+                    self.input.add_bytes(b"\x1bOS");
                 }
                 true
             }
             "f5" => {
-                self.pty.add_csi_tilde(csi, 15);
+                self.input.add_csi_tilde(csi, 15);
                 true
             }
             "f6" => {
-                self.pty.add_csi_tilde(csi, 17);
+                self.input.add_csi_tilde(csi, 17);
                 true
             }
             "f7" => {
-                self.pty.add_csi_tilde(csi, 18);
+                self.input.add_csi_tilde(csi, 18);
                 true
             }
             "f8" => {
-                self.pty.add_csi_tilde(csi, 19);
+                self.input.add_csi_tilde(csi, 19);
                 true
             }
             "f9" => {
-                self.pty.add_csi_tilde(csi, 20);
+                self.input.add_csi_tilde(csi, 20);
                 true
             }
             "f10" => {
-                self.pty.add_csi_tilde(csi, 21);
+                self.input.add_csi_tilde(csi, 21);
                 true
             }
             "f11" => {
-                self.pty.add_csi_tilde(csi, 23);
+                self.input.add_csi_tilde(csi, 23);
                 true
             }
             "f12" => {
-                self.pty.add_csi_tilde(csi, 24);
+                self.input.add_csi_tilde(csi, 24);
                 true
             }
             _ => {
                 if let Some(text) = event.keystroke.key_char.as_deref() {
                     if mods.alt {
-                        self.pty.add_bytes([0x1b]);
+                        self.input.add_bytes([0x1b]);
                     }
-                    self.pty.add_bytes(text.as_bytes());
+                    self.input.add_bytes(text.as_bytes());
                     true
                 } else {
                     // No text (e.g. IME composition in progress): leave it alone.
@@ -936,6 +1006,15 @@ impl TerminalSession {
     /// An empty name drops the custom title and goes back to the shell's own.
     pub fn rename(&mut self, name: String) {
         self.custom_title = (!name.trim().is_empty()).then_some(name);
+        self.input.send(ClientMessage::Rename {
+            id: self.input.id(),
+            name: self.custom_title.clone(),
+        });
+    }
+
+    /// The name another client gave it.
+    pub fn set_name(&mut self, name: Option<String>) {
+        self.custom_title = name;
     }
 
     pub fn title(&self) -> &str {
@@ -1012,7 +1091,7 @@ impl TerminalSession {
             vt100::MouseProtocolEncoding::Sgr => {
                 let terminator = if release { 'm' } else { 'M' };
                 let seq = format!("\x1b[<{code};{col};{row}{terminator}");
-                self.pty.add_bytes(seq.as_bytes());
+                self.input.add_bytes(seq.as_bytes());
             }
             vt100::MouseProtocolEncoding::Default | vt100::MouseProtocolEncoding::Utf8 => {
                 let Some(cb) = code.checked_add(32) else {
@@ -1024,7 +1103,7 @@ impl TerminalSession {
                 let Some(cy) = u8::try_from(row).ok().and_then(|v| v.checked_add(32)) else {
                     return;
                 };
-                self.pty.add_bytes([0x1b, b'[', b'M', cb, cx, cy]);
+                self.input.add_bytes([0x1b, b'[', b'M', cb, cx, cy]);
             }
         }
     }
@@ -1142,6 +1221,21 @@ mod tests {
         }
         assert!(!tab.is_focused());
         assert_eq!(tab.layout(area), [(session(4), area)]);
+    }
+
+    #[test]
+    fn a_tab_survives_the_trip_through_the_server() {
+        let mut tab = Tab::new(session(1));
+        assert!(tab.split_active(SplitDirection::Horizontal, session(2)));
+        assert!(tab.split_active(SplitDirection::Vertical, session(3)));
+        assert!(tab.set_active_session(session(2)));
+        assert!(tab.toggle_focus());
+        let layout = tab.to_layout().unwrap();
+        let restored = Tab::from_layout(&layout);
+        assert_eq!(restored.to_layout(), Some(layout));
+        assert_eq!(restored.sessions(), tab.sessions());
+        assert_eq!(restored.active_session(), Some(session(2)));
+        assert!(restored.is_focused());
     }
 
     #[test]

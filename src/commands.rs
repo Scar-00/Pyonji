@@ -1,13 +1,15 @@
 use std::{collections::HashSet, ops::Range, rc::Rc, str::FromStr};
 
 use gpui::{Context, Window};
+use pyonji_protocol::ClientMessage;
 use nucleo_matcher::{Config as MatchConfig, Matcher, Utf32Str};
 
 use crate::{
     Pyonji,
     config::{self, LuaAction},
     logging::ResultLogExt as _,
-    pty::SshConnection,
+    config::SshConnection,
+    client::RemoteServer,
     terminal::SessionId,
     ui::{OverlayScreen, StatusBarMode},
 };
@@ -131,6 +133,7 @@ pub struct Match {
 pub fn all(py: &Pyonji) -> Vec<Command> {
     let mut commands = builtins();
     commands.extend(from_ssh_sessions(&py.ssh_sessions));
+    commands.extend(from_servers(&py.servers));
     commands.extend(from_lua_actions(&py.registered_callbacks));
     commands
 }
@@ -440,7 +443,7 @@ fn builtins() -> Vec<Command> {
             Origin::Sessions,
             "Open a file or a directory in a new session",
             |_, py: &mut Pyonji, window: &mut Window, cx: &mut Context<Pyonji>| {
-                open(OverlayScreen::Opener, py, window, cx);
+                py.open_opener(window, cx);
             },
         ),
         Command::new(
@@ -503,9 +506,7 @@ fn builtins() -> Vec<Command> {
                 let Some(id) = session_id(args.first()).or_else(|| py.active_session()) else {
                     return;
                 };
-                if let Some(session) = py.session_manager.session_mut(id) {
-                    session.pty.kill();
-                }
+                py.session_manager.send(ClientMessage::Kill { id: id.0 });
                 py.close_session(id, cx);
             },
         ),
@@ -567,6 +568,32 @@ fn builtins() -> Vec<Command> {
             },
         ),
     ]
+}
+
+/// Nothing to offer until the config names a server to switch to.
+fn from_servers(servers: &[RemoteServer]) -> Vec<Command> {
+    let command = |name: &str, summary: String| {
+        let target = name.to_string();
+        Command::new(
+            format!("server: {name}"),
+            [],
+            Origin::Remote,
+            summary,
+            move |_, py: &mut Pyonji, window: &mut Window, cx: &mut Context<Pyonji>| {
+                if let Err(error) = py.connect(Some(&target), window, cx) {
+                    window.dispatch_action(Box::new(crate::PushError::new(error)), cx);
+                }
+            },
+        )
+    };
+    let mut commands: Vec<_> = servers
+        .iter()
+        .map(|server| command(&server.name, format!("Show the sessions on {}", server.name)))
+        .collect();
+    if !commands.is_empty() {
+        commands.push(command("local", "Show the sessions on this machine".into()));
+    }
+    commands
 }
 
 fn from_ssh_sessions(sessions: &[SshConnection]) -> Vec<Command> {

@@ -14,22 +14,22 @@
 mod profiling;
 
 mod assets;
+mod client;
 mod commands;
 mod config;
 mod logging;
 mod lua_complete;
-mod pty;
 mod renderer;
 mod terminal;
 mod ui;
 mod util;
+mod workspace;
 #[cfg(all(test, feature = "profiling"))]
 mod bench;
 
 use assets::{GlobalAssets, PyonjiAsset, PyonjiAssetsSource};
 #[cfg(windows)]
 use gpui_component::TITLE_BAR_HEIGHT;
-use pty::Event;
 use terminal::{Tab as TerminalTab, *};
 use tracing::Level;
 use tracing_subscriber::fmt::time;
@@ -49,6 +49,8 @@ use gpui_base::*;
 use gpui_component::{Icon, Root, TitleBar, WindowExt, notification::NotificationType};
 use gpui_component_assets as gassets;
 use mlua::prelude::*;
+use path_absolutize::Absolutize as _;
+use pyonji_protocol::{Program, StateDir};
 use smallvec::{SmallVec, smallvec};
 use tracing_subscriber::prelude::*;
 
@@ -59,7 +61,9 @@ use crate::logging::ResultLogExt as _;
 use crate::logging::TracingLogSubscriber;
 use crate::ui::DividerDrag;
 use crate::{
-    pty::SshConnection,
+    client::RemoteServer,
+    config::SshConnection,
+    workspace::Workspace,
     ui::{OverlayScreen, StatusBar, StatusBarEvent, StatusBarMode},
 };
 
@@ -79,10 +83,64 @@ actions!([
 
 #[derive(clap::Parser)]
 struct Cli {
+    /// Directory to open a session in.
     path: Option<PathBuf>,
+    /// Show the sessions of this server from the config's `servers`.
+    #[arg(long, value_name = "NAME")]
+    connect: Option<String>,
+    /// Only run the server that keeps this machine's sessions. The app
+    /// starts it by itself when needed.
+    #[arg(long)]
+    server: bool,
+    /// With `--server`, let in apps on other machines at this address.
+    #[arg(long, value_name = "ADDRESS", requires = "server")]
+    listen: Option<String>,
+    /// Print the key other machines need to connect to this one.
+    #[arg(long)]
+    server_key: bool,
+    /// Close every session on this machine and stop its server.
+    #[arg(long)]
+    stop_server: bool,
+}
+
+impl Cli {
+    /// Do what needs no window, if that is what was asked.
+    fn run_headless(&self) -> Option<Result<()>> {
+        let run = |then: &dyn Fn(&StateDir) -> Result<()>| then(&StateDir::open()?);
+        if self.server {
+            Some(run(&|state| {
+                let options = pyonji_server::Options {
+                    listen: self.listen.clone(),
+                    automatic: true,
+                };
+                pyonji_server::run(state, &options)
+            }))
+        } else if self.server_key {
+            Some(run(&|state| {
+                println!("{}", state.key()?);
+                Ok(())
+            }))
+        } else if self.stop_server {
+            Some(run(&pyonji_server::stop))
+        } else {
+            None
+        }
+    }
+}
+
+enum Event {
+    ConfigChanged,
+    LuaPrint(String),
 }
 
 fn main() {
+    if let Some(result) = Cli::parse().run_headless() {
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     profiling::init();
     renderer::prewarm_system_fonts();
     cfg_select! {
@@ -150,6 +208,7 @@ struct Pyonji {
     focus_handle: FocusHandle,
 
     //workspace
+    workspace: Workspace,
     session_manager: SessionManager,
     /// The grid's colours, from the config's `colors`.
     pub terminal_colors: TerminalColors,
@@ -180,6 +239,9 @@ struct Pyonji {
     ligatures: bool,
     default_cwd: Option<PathBuf>,
     ssh_sessions: Vec<SshConnection>,
+    servers: Vec<RemoteServer>,
+    /// Where this machine's server lets in other machines, if at all.
+    server_listen: Option<String>,
     registered_callbacks: Vec<LuaAction>,
     editor: Option<String>,
     desired_shell: Option<String>,
@@ -227,14 +289,15 @@ impl Pyonji {
         let focus_handle = Self::setup_focus_with_observers(window, cx);
 
         let py = cx.weak_entity();
-        Self::spawn_inital_session(window, cx);
+        Self::spawn_inital_connection(window, cx);
         Self {
             cli,
             lua,
             _tx: tx.clone(),
             focus_handle,
 
-            session_manager: SessionManager::new(tx.clone()),
+            workspace: Workspace::default(),
+            session_manager: SessionManager::default(),
             terminal_colors: TerminalColors::DEFAULT,
             tabs: array::from_fn(|_| None),
             current_tab: Some(0),
@@ -256,6 +319,8 @@ impl Pyonji {
             ligatures: true,
             default_cwd: None,
             ssh_sessions: vec![],
+            servers: vec![],
+            server_listen: None,
             registered_callbacks: vec![],
             editor: None,
             desired_shell: None,
@@ -308,7 +373,12 @@ impl Pyonji {
         })
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                // Another client may have resized the sessions to fit itself.
+                if let Some(tab) = this.current_tab {
+                    this.resize_tab(tab, cx);
+                }
+            } else {
                 this.selection_drag = None;
                 this.terminal.update(cx, |terminal, cx| {
                     terminal.divider_drag = None;
@@ -355,29 +425,7 @@ impl Pyonji {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 if let Ok(event) = rx.recv().await {
-                    // Events still waiting behind this one: a growing backlog
-                    // means the UI thread can't keep up with the PTYs.
-                    profile_value!("event.backlog", rx.len());
                     _ = this.update_in(cx, |this, window, cx| match event {
-                        Event::Closed(id) => {
-                            if this.close_session(id, cx) && this.session_manager.is_empty() {
-                                cx.quit();
-                            }
-                            cx.notify();
-                        }
-                        Event::Data(id, data, stamp) => {
-                            stamp.record_since("event.data.queue_latency");
-                            profile_scope!("event.data.handle");
-                            this.session_manager.update_session(id, &data, &this.terminal_colors);
-                            profile_count!("event.data.notify");
-                            cx.notify();
-                        }
-                        Event::ProgramChanged((id, title)) => {
-                            if let Some(session) = this.session_manager.session_mut(id) {
-                                session.set_title(title);
-                                cx.notify();
-                            }
-                        }
                         Event::ConfigChanged => {
                             profile_scope!("config.load");
                             if let Err(e) = config::load(this, window, cx) {
@@ -397,24 +445,16 @@ impl Pyonji {
         })
     }
 
-    fn spawn_inital_session(window: &mut Window, cx: &mut Context<Self>) {
+    fn spawn_inital_connection(window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in_with_priority(Priority::High, window, async move |this, cx| {
             _ = this.update_in(cx, |this, window, cx| {
                 if let Err(e) = config::load(this, window, cx) {
                     window.dispatch_action(Box::new(PushError::new(e)), cx);
                 }
-                let res = this
-                    .session_manager
-                    .create_session(20, 80, this.cli.path.as_deref(), this.desired_shell.clone());
-                match res {
-                    Ok(id) => {
-                        this.tabs[0] = Some(TerminalTab::new(id));
-                        this.current_tab = Some(0);
-                        cx.notify();
-                    }
-                    Err(e) => {
-                        window.dispatch_action(Box::new(PushError::new(e.to_string())), cx);
-                    }
+                let name = this.cli.connect.clone();
+                if let Err(error) = this.connect(name.as_deref(), window, cx) {
+                    window.dispatch_action(Box::new(PushError::new(error)), cx);
+                    this.connect(None, window, cx).log();
                 }
             });
         })
@@ -704,6 +744,7 @@ impl Pyonji {
 impl Render for Pyonji {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         profile_scope!("ui.root.render");
+        self.sync_workspace();
         let dimmed = window.has_active_dialog(cx);
         let theme = cx.theme();
         // The grid dims itself under a dialog; the frame around it follows,
@@ -1034,13 +1075,47 @@ impl Pyonji {
             Some(slot) if slot < self.tabs.len() => slot,
             _ => return Err(anyhow!("tab index out of range")),
         };
-        let cwd = self.default_cwd.clone();
-        let owned_dir = dir.map(PathBuf::from);
-        let path = owned_dir.as_deref().or(cwd.as_deref());
-        let id = self
-            .session_manager
-            .create_session(20, 80, path, self.desired_shell.clone())
-            .map_err(mlua::Error::external)?;
+        let id = self.start_shell(dir, cx)?;
+        self.place_session(id, slot, parent, cx)
+    }
+
+    /// Start a shell that has yet to be placed in a tab.
+    fn start_shell(&mut self, dir: Option<&Path>, cx: &Context<Self>) -> Result<SessionId> {
+        // Settings about this machine mean nothing to another.
+        let local = self.workspace.is_local();
+        let dir = dir.or(self.default_cwd.as_deref().filter(|_| local));
+        let dir = match dir {
+            Some(dir) if local => Some(dir.absolutize()?.into_owned()),
+            dir => dir.map(Path::to_path_buf),
+        };
+        let program = Program::Shell(self.desired_shell.clone());
+        self.start_session(dir.as_deref(), program, cx)
+    }
+
+    fn start_session(
+        &mut self,
+        dir: Option<&Path>,
+        program: Program,
+        cx: &Context<Self>,
+    ) -> Result<SessionId> {
+        let terminal = self.terminal.read(cx);
+        let (rows, cols) = (terminal.rows.max(1), terminal.cols.max(1));
+        let env = self.workspace.is_local().then(|| {
+            std::env::vars_os()
+                .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+                .collect()
+        });
+        self.session_manager
+            .create_session(rows, cols, dir, program, env)
+    }
+
+    fn place_session(
+        &mut self,
+        id: SessionId,
+        slot: usize,
+        parent: Option<SessionId>,
+        cx: &mut Context<Self>,
+    ) -> Result<SessionId> {
         if self.tabs[slot].is_none() {
             self.tabs[slot] = Some(TerminalTab::new(id));
         } else {
@@ -1054,7 +1129,7 @@ impl Pyonji {
                 )
                 .unwrap_or(false);
             if !placed {
-                self.session_manager.remove_session(id);
+                self.session_manager.kill_session(id);
                 return Err(anyhow!("failed to place session"));
             }
         }
@@ -1073,29 +1148,12 @@ impl Pyonji {
             Some(slot) if slot < self.tabs.len() => slot,
             _ => return Err(anyhow!("tab index out of range")),
         };
-        let id = self
-            .session_manager
-            .create_remote_session(20, 80, connection)
-            .map_err(mlua::Error::external)?;
-        if self.tabs[slot].is_none() {
-            self.tabs[slot] = Some(TerminalTab::new(id));
-        } else {
-            let placed = self.tabs[slot]
-                .as_mut()
-                .map(
-                    |tab| match parent.filter(|id| tab.sessions().contains(id)) {
-                        Some(at) => tab.split_on(at, SplitDirection::Vertical, id),
-                        None => tab.split_active(SplitDirection::Vertical, id),
-                    },
-                )
-                .unwrap_or(false);
-            if !placed {
-                self.session_manager.remove_session(id);
-                return Err(anyhow!("failed to place session"));
-            }
-        }
-        self.resize_tab(slot, cx);
-        Ok(id)
+        let program = Program::Ssh {
+            user: connection.user_name.clone(),
+            host: connection.ip.to_string(),
+        };
+        let id = self.start_session(None, program, cx)?;
+        self.place_session(id, slot, parent, cx)
     }
 
     pub fn split_active(
@@ -1107,14 +1165,12 @@ impl Pyonji {
         if self.active_session().is_none() {
             return Err(anyhow!("no active session to split"));
         }
-        let id = self
-            .session_manager
-            .create_session(20, 80, self.default_cwd.as_deref(), self.desired_shell.clone())?;
+        let id = self.start_shell(None, cx)?;
         let placed = self.tabs[current]
             .as_mut()
             .is_some_and(|tab| tab.split_active(direction, id));
         if !placed {
-            self.session_manager.remove_session(id);
+            self.session_manager.kill_session(id);
             return Err(anyhow!("failed to split the active pane"));
         }
         self.resize_tab(current, cx);
@@ -1221,17 +1277,11 @@ impl Pyonji {
     }
 
     pub fn switch_tab(&mut self, tab: usize, cx: &mut Context<Self>) -> bool {
-        let terminal = self.terminal.read(cx);
         if tab >= self.tabs.len() {
             return false;
         }
         if self.tabs[tab].is_none() {
-            let id = match self.session_manager.create_session(
-                terminal.rows.max(1),
-                terminal.cols.max(1),
-                self.default_cwd.as_deref(),
-                self.desired_shell.clone()
-            ) {
+            let id = match self.start_shell(None, cx) {
                 Ok(id) => id,
                 Err(error) => {
                     tracing::error!(error = ?error, "failed to create tab session");
@@ -1299,6 +1349,9 @@ impl Pyonji {
 
     pub fn resize_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         let terminal = self.terminal.read(cx);
+        if !terminal.is_measured() {
+            return;
+        }
         let Some(tab) = self.tabs[index].as_ref() else {
             return;
         };
@@ -1312,6 +1365,7 @@ impl Pyonji {
                 session_id,
                 geometry.rows.max(1),
                 geometry.cols.max(1),
+                true,
             );
         }
     }

@@ -19,6 +19,9 @@ A terminal emulator whose grid is drawn on the GPU, configured from Lua.
 - **Cursor shape** follows the terminal's own `DECSCUSR` sequence — bar, block
   or underline — so applications that set it are honoured.
 - **IME preedit** and clipboard paste on <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd>.
+- **Sessions that outlive the window.** A server in the background keeps the
+  shells, their screens and the tab layout. Close the app and open it again,
+  or connect from another machine, and everything is where it was.
 - **SSH sessions** over libssh2, declared in the config.
 - **Overlays** for the command palette, the session list, a directory picker,
   and the release screen.
@@ -43,8 +46,7 @@ A terminal emulator whose grid is drawn on the GPU, configured from Lua.
   Every glyph stays in the cell its text came from. `ligatures = false`
   draws each cell on its own.
 
-There is no image protocol (sixel, iTerm inline images) and no session
-multiplexer.
+There is no image protocol (sixel, iTerm inline images).
 
 ## Building
 
@@ -93,6 +95,56 @@ cargo run --release -- ~/dev/project
 The single optional positional argument is the directory the first session
 opens in. Without it, `default_cwd` from the config is used, falling back to
 the process working directory.
+
+### Sessions and servers
+
+The app is a client. The sessions belong to a server, which the app starts in
+the background when none is running and which carries on when the app closes.
+It exits by itself once the last session has ended and no app is connected.
+
+Several windows, on one machine or many, can show the same sessions at once.
+They share tabs and splits, but each has its own tab in front. A session takes
+the size of the window that last used it.
+
+| Command | |
+|---|---|
+| `pyonji --connect pi` | open showing the server `pi` from the config |
+| `pyonji --stop-server` | close this machine's sessions and stop its server |
+| `pyonji --server-key` | print the key other machines need to connect here |
+
+To reach another machine's sessions, run a server there. `pyonji-server` is
+the same server without the app, and builds without any graphics libraries:
+
+```bash
+cargo build --locked --release -p pyonji-server
+pyonji-server --listen 0.0.0.0   # port 7717 unless the address names one
+pyonji-server key                # the key for the config below
+pyonji-server stop
+```
+
+Or, to share the sessions of a machine that runs the app, set
+`server_listen = "0.0.0.0"` in its config. That is read when its server
+starts, so stop a running one first.
+
+Then name it in the config of the machine to connect from, and pick
+`server: pi` in the command palette, or bind `py.connect("pi")`.
+`server: local` goes back.
+
+```lua
+py:config({
+    servers = {
+        { name = "pi", address = "192.168.1.101", key = "..." },
+    },
+})
+```
+
+Connections are encrypted and need the key at both ends (Noise `NNpsk0`).
+**Whoever has the key can run commands as the server's user**, so treat it
+like a private key. Deleting `server.key` from the state directory
+(`~/.local/share/pyonji`, `%LOCALAPPDATA%\pyonji`) and restarting the server
+makes a new one. Both ends must run the same release.
+
+Reboots and `--stop-server` do end sessions; only the app comes and goes.
 
 ### Releases
 
@@ -258,6 +310,7 @@ move the language server's suggestions instead of walking what came before.
   inputs, buttons, scrollbars, and the theme
 - [vt100](https://github.com/doy/vt100-rust) — terminal emulation
 - [portable-pty](https://github.com/wezterm/wezterm) — local PTYs
+- [snow](https://github.com/mcginty/snow) — the Noise protocol, for server connections
 - [ssh2](https://github.com/alexcrichton/ssh2-rs) — SSH
 - [swash](https://github.com/BrianSharpe/swash) — font shaping and rasterising
 - [mlua](https://github.com/mlua-rs/mlua) — Lua, vendored build

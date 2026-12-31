@@ -1,10 +1,12 @@
-use crate::pty::{Event as PtyEvent, SshConnection};
+use crate::client::RemoteServer;
+use crate::Event;
 use crate::renderer::{Color, TerminalColors};
 use crate::terminal::{SessionId, SplitDirection};
 use crate::ui::OverlayScreen;
 use crate::util::UnsafeRefMut;
 use crate::{EnterLuaRepl, EnterRename, ExecKeybind, OpenPalette, Pyonji};
 use anyhow::{anyhow, Context as _, Result};
+use pyonji_protocol::ClientMessage;
 use async_channel::Sender;
 use gpui::{App, Context, Entity, EntityId, KeyBinding, WeakEntity, Window};
 use mlua::{prelude::*, FromLua};
@@ -22,6 +24,13 @@ pub const LUA_MODULES: &[(&str, &str)] = &[
     ("lua.keybind", include_str!("../resources/lua/keybind.lua")),
     ("lua.themes", include_str!("../resources/lua/themes.lua")),
 ];
+
+#[derive(Debug, Clone)]
+pub struct SshConnection {
+    pub name: String,
+    pub user_name: String,
+    pub ip: IpAddr,
+}
 
 #[allow(dead_code)]
 pub struct LuaAction {
@@ -146,6 +155,8 @@ impl LuaUserData for LuaProxy {
             let default_cwd: Option<Option<String>> =
                 config_option_value(lua, &table, "default_cwd");
             let ssh_sessions = util::collect_ssh_sessions(lua, &table);
+            let servers = config_value(lua, &table, "servers")
+                .map(|servers| util::collect_servers(lua, servers));
             let colors = config_value::<LuaTable>(lua, &table, "colors")
                 .map(|colors| terminal_colors(lua, &colors, this.py.terminal_colors));
 
@@ -166,6 +177,12 @@ impl LuaUserData for LuaProxy {
             }
             if let Some(sessions) = ssh_sessions {
                 this.py.ssh_sessions = sessions;
+            }
+            if let Some(servers) = servers {
+                this.py.servers = servers;
+            }
+            if let Some(listen) = config_option_value::<String>(lua, &table, "server_listen") {
+                this.py.server_listen = listen;
             }
             if let Some(colors) = colors {
                 this.py.terminal_colors = colors;
@@ -270,9 +287,7 @@ impl LuaUserData for LuaProxy {
                 if this.py.session_manager.session(id).is_none() {
                     return Ok(false);
                 }
-                if let Some(term_session) = this.py.session_manager.session_mut(id) {
-                    term_session.pty.kill();
-                }
+                this.py.session_manager.send(ClientMessage::Kill { id: id.0 });
                 this.py.close_session(id, &mut this.cx.as_ctx());
                 Ok(true)
             })
@@ -440,10 +455,19 @@ impl LuaUserData for LuaProxy {
         methods.add_function("open_opener", |lua, this: Option<LuaAnyUserData>| {
             callable_action!(lua, this => |this: &mut Self| -> LuaResult<()> {
                 let window = this.window.as_mut();
-                this.py.overlay.update(this.cx.app.as_mut(), |this, cx| {
-                    this.open(OverlayScreen::Opener, window, cx);
-                });
+                this.py.open_opener(window, &mut this.cx.as_ctx());
                 Ok(())
+            })
+        });
+        methods.add_function("connect", |lua, args: LuaMultiValue| {
+            let (this, (name,)) = args!(args, lua, (Option<String>,));
+            callable_action!(lua, this => {
+                let name = name.clone();
+                move |this: &mut Self| -> LuaResult<()> {
+                    let window = this.window.as_mut();
+                    this.py.connect(name.as_deref(), window, &mut this.cx.as_ctx())?;
+                    Ok(())
+                }
             })
         });
         methods.add_function("open_palette", |lua, this: Option<LuaAnyUserData>| {
@@ -506,6 +530,9 @@ impl LuaUserData for LuaProxy {
         });
         fields.add_field_method_get("detached_sessions", |lua, this| {
             lua.create_sequence_from(this.py.detached_sessions.clone())
+        });
+        fields.add_field_method_get("server", |_, this| {
+            Ok(this.py.workspace.remote_name().map(str::to_owned))
         });
         fields.add_field_method_get("ssh_sessions", |lua, this| {
             let table = lua.create_table()?;
@@ -695,7 +722,7 @@ fn resolve_value<T: FromLua>(lua: &Lua, value: LuaValue, key: &str) -> Option<T>
     }
 }
 
-pub fn watch(tx: Sender<PtyEvent>) {
+pub fn watch(tx: Sender<Event>) {
     let Some(path) = util::config_path() else {
         return;
     };
@@ -715,7 +742,7 @@ pub fn watch(tx: Sender<PtyEvent>) {
                     continue;
                 };
                 if matches!(event.kind, EventKind::Modify(_)) {
-                    tx.force_send(PtyEvent::ConfigChanged)
+                    tx.force_send(Event::ConfigChanged)
                         .expect("event tx closed");
                 }
                 if matches!(event.kind, EventKind::Remove(_)) {
@@ -749,6 +776,8 @@ fn load_file(this: &mut Pyonji, window: &mut Window, cx: &mut Context<Pyonji>) -
     gpui_component::init(cx);
     crate::ui::Theme::apply_component_theme(window, cx);
     this.ssh_sessions.clear();
+    this.servers.clear();
+    this.server_listen = None;
     this.registered_callbacks.clear();
 
     let lua = this.lua.clone();
@@ -855,6 +884,31 @@ pub(crate) mod util {
             })
             .collect::<LuaResult<Vec<_>>>()
             .ok()
+    }
+
+    /// Bad entries are reported and skipped.
+    pub fn collect_servers(lua: &Lua, servers: Vec<LuaTable>) -> Vec<RemoteServer> {
+        let server = |table: &LuaTable| -> LuaResult<RemoteServer> {
+            let field = |key: &str| {
+                table
+                    .get(key)
+                    .and_then(|value| from_value::<String>(value, lua))
+                    .map_err(|error| LuaError::runtime(format!("`{key}`: {error}")))
+            };
+            Ok(RemoteServer {
+                name: field("name")?,
+                address: field("address")?,
+                key: field("key")?,
+            })
+        };
+        servers
+            .iter()
+            .filter_map(|table| {
+                server(table)
+                    .inspect_err(|error| tracing::error!(%error, "bad entry in `servers`"))
+                    .ok()
+            })
+            .collect()
     }
 
     pub fn from_value<T: FromLua>(value: LuaValue, lua: &Lua) -> LuaResult<T> {

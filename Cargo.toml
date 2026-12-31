@@ -1,6 +1,12 @@
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.4.0"
+
 [package]
 name = "pyonji"
-version = "0.4.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.95"
 
@@ -14,7 +20,8 @@ async-channel = "2.5.0"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 etagere = "0.3.0"
 swash = "0.2.10"
-portable-pty = "0.9.0"
+pyonji-protocol = { path = "crates/pyonji-protocol" }
+pyonji-server = { path = "crates/pyonji-server" }
 tracing = "0.1"
 tracing-core = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "chrono"] }
@@ -67,12 +74,6 @@ which = "8.0.6"
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "29.0.3", features = ["static-dxc"] }
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Environment",
-    "Win32_System_Threading",
-] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.30"

@@ -23,122 +23,15 @@ use wgpu::{
 use crate::profiling::Stamp;
 use crate::terminal::{Divider, PaneGeometry, SplitDirection};
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Color([u8; 4]);
+pub use pyonji_protocol::{Color, TerminalColors};
 
-/// The colours programs draw with when they name none, or one of the 16
-/// ANSI colours, plus the cursor and selection. Set from the config's
-/// `colors`; the app owns them and hands them to the renderer each frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TerminalColors {
-    pub foreground: Color,
-    pub background: Color,
-    pub cursor: Color,
-    pub selection_foreground: Color,
-    pub selection_background: Color,
-    pub ansi: [Color; 16],
+pub trait ColorExt {
+    fn to_wgpu(self) -> wgpu::Color;
 }
 
-impl TerminalColors {
-    pub const DEFAULT: Self = Self {
-        foreground: Color([0xc6, 0xd0, 0xf5, 0xFF]),
-        background: Color([0x18, 0x18, 0x18, 0xFF]),
-        cursor: Color([0xdc, 0xdc, 0xdc, 0xFF]),
-        selection_foreground: Color([0x18, 0x18, 0x18, 0xFF]),
-        selection_background: Color([0xc9, 0xa7, 0xe8, 0xFF]),
-        ansi: [
-            Color([0x36, 0x38, 0x4a, 0xFF]),
-            Color([0xd4, 0x6c, 0x8a, 0xFF]),
-            Color([0x82, 0xb8, 0x7e, 0xFF]),
-            Color([0xd9, 0xb8, 0x8a, 0xFF]),
-            Color([0x6c, 0x8c, 0xd8, 0xFF]),
-            Color([0xc8, 0x96, 0xc8, 0xFF]),
-            Color([0x72, 0xb4, 0xa8, 0xFF]),
-            Color([0x94, 0x9c, 0xb4, 0xFF]),
-            Color([0x48, 0x4b, 0x5e, 0xFF]),
-            Color([0xd4, 0x6c, 0x8a, 0xFF]),
-            Color([0x82, 0xb8, 0x7e, 0xFF]),
-            Color([0xd9, 0xb8, 0x8a, 0xFF]),
-            Color([0x6c, 0x8c, 0xd8, 0xFF]),
-            Color([0xc8, 0x96, 0xc8, 0xFF]),
-            Color([0x72, 0xb4, 0xa8, 0xFF]),
-            Color([0x88, 0x8f, 0xa8, 0xFF]),
-        ],
-    };
-
-    /// The colour a cell names; `Default` is the background, since that is
-    /// what it means for every attribute except the foreground.
-    #[inline]
-    pub fn resolve(&self, color: vt100::Color) -> Color {
-        match color {
-            vt100::Color::Idx(idx) => self.indexed(idx),
-            vt100::Color::Rgb(r, g, b) => Color::rgb(r, g, b),
-            vt100::Color::Default => self.background,
-        }
-    }
-
-    /// One of the 256 indexed colours: the configured 16, then the fixed
-    /// 6x6x6 cube and grey ramp.
-    pub fn indexed(&self, idx: u8) -> Color {
-        if idx < 16 {
-            return self.ansi[usize::from(idx)];
-        }
-        if (16..=231).contains(&idx) {
-            let n = idx - 16;
-            let step = [0, 95, 135, 175, 215, 255];
-            return Color::rgb(
-                step[usize::from(n / 36)],
-                step[usize::from((n % 36) / 6)],
-                step[usize::from(n % 6)],
-            );
-        }
-        let gray = 8u8.saturating_add((idx - 232).saturating_mul(10));
-        Color::rgb(gray, gray, gray)
-    }
-}
-
-#[allow(unused)]
-impl Color {
-    pub fn inner(self) -> [u8; 4] {
-        self.0
-    }
-
-    pub fn rgb(r: u8, g: u8, b: u8) -> Self {
-        Self([r, g, b, 0xFF])
-    }
-
-    pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
-        Self([r, g, b, a])
-    }
-
-    pub fn u32(v: u32) -> Self {
-        Color([
-            ((v >> 24) & 0xFF) as u8,
-            ((v >> 16) & 0xFF) as u8,
-            ((v >> 8) & 0xFF) as u8,
-            (v & 0xFF) as u8,
-        ])
-    }
-
-    /// `#rgb`, `#rrggbb` or `#rrggbbaa`; the `#` may be left out.
-    pub fn parse_hex(text: &str) -> Option<Self> {
-        let hex = text.trim();
-        let hex = hex.strip_prefix('#').unwrap_or(hex);
-        if !hex.is_ascii() {
-            return None;
-        }
-        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
-        let nibble = |i: usize| u8::from_str_radix(&hex[i..=i], 16).ok().map(|v| v * 0x11);
-        match hex.len() {
-            3 => Some(Self([nibble(0)?, nibble(1)?, nibble(2)?, 0xFF])),
-            6 => Some(Self([byte(0)?, byte(2)?, byte(4)?, 0xFF])),
-            8 => Some(Self([byte(0)?, byte(2)?, byte(4)?, byte(6)?])),
-            _ => None,
-        }
-    }
-
-    pub fn to_wgpu(self) -> wgpu::Color {
-        let [r, g, b, a] = self.0;
+impl ColorExt for Color {
+    fn to_wgpu(self) -> wgpu::Color {
+        let [r, g, b, a] = self.inner();
         wgpu::Color {
             r: f64::from(r) / 255.0,
             g: f64::from(g) / 255.0,
@@ -149,10 +42,10 @@ impl Color {
 }
 
 fn fade(color: Color, toward: Color, amount: f32) -> Color {
-    let [r, g, b, a] = color.0;
-    let [tr, tg, tb, _] = toward.0;
+    let [r, g, b, a] = color.inner();
+    let [tr, tg, tb, _] = toward.inner();
     let mix = |c: u8, t: u8| (f32::from(c) + (f32::from(t) - f32::from(c)) * amount).round() as u8;
-    Color([mix(r, tr), mix(g, tg), mix(b, tb), a])
+    Color::rgba(mix(r, tr), mix(g, tg), mix(b, tb), a)
 }
 
 pub struct Renderer {
@@ -173,6 +66,30 @@ pub struct Pane<'a> {
     pub geometry: PaneGeometry,
     pub is_active: bool,
     pub selection: Option<&'a crate::terminal::Selection>,
+}
+
+impl Pane<'_> {
+    /// The rows and columns there are to draw. A session that another
+    /// client has at a larger size is cut off at the edge of the pane.
+    fn visible_size(&self) -> (u16, u16) {
+        let (rows, cols) = self.screen.size();
+        (
+            rows.get().min(self.geometry.rows),
+            cols.get().min(self.geometry.cols),
+        )
+    }
+
+    /// Where the cursor is, if it can be seen.
+    fn cursor(&self) -> Option<(u16, u16)> {
+        let (row, col) = self.screen.cursor_position();
+        let (rows, cols) = self.visible_size();
+        // It rests just past the last column while a wrap is pending.
+        let visible = !self.screen.hide_cursor()
+            && self.screen.scrollback() == 0
+            && row < rows
+            && col <= cols;
+        visible.then_some((row, col))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -324,8 +241,9 @@ impl Renderer {
             }
             // Unfocused panes keep a hollow block where their cursor is, so
             // you can see where typing would go once you switch to them.
-            if !pane.is_active && !pane.screen.hide_cursor() && pane.screen.scrollback() == 0 {
-                let (row, col) = pane.screen.cursor_position();
+            if !pane.is_active
+                && let Some((row, col)) = pane.cursor()
+            {
                 let left = cell_width * (f32::from(pane.geometry.x) + f32::from(col));
                 let bottom = self.line_height * (f32::from(pane.geometry.y) + f32::from(row) + 1.0);
                 let cell_w = cell_width;
@@ -346,8 +264,9 @@ impl Renderer {
                 }
             }
 
-            if pane.is_active && !pane.screen.hide_cursor() && pane.screen.scrollback() == 0 {
-                let (row, col) = pane.screen.cursor_position();
+            if pane.is_active
+                && let Some((row, col)) = pane.cursor()
+            {
                 let x = cell_width * (f32::from(pane.geometry.x) + f32::from(col));
                 let y = self.line_height * (f32::from(pane.geometry.y) + f32::from(row) + 1.0);
                 let [x, y] = self.ndc([x, y], size);
@@ -576,11 +495,11 @@ fn row_blocks<'a, 'p, 'b>(
         .filter(|pane| pane.geometry.cols > 0 && pane.geometry.rows > 0);
     let total_rows: usize = panes
         .clone()
-        .map(|pane| usize::from(pane.screen.size().0.get()))
+        .map(|pane| usize::from(pane.visible_size().0))
         .sum();
     let block_rows = total_rows.div_ceil(threads.max(1)).max(MIN_BLOCK_ROWS) as u16;
     let blocks = panes.flat_map(|pane| {
-        let rows = pane.screen.size().0.get();
+        let (rows, _) = pane.visible_size();
         (0..rows)
             .step_by(usize::from(block_rows))
             .map(move |start| RowBlock {
@@ -609,7 +528,7 @@ fn build_block<'b>(
 ) -> Chunk<'b> {
     let pane = block.pane;
     let colors = &ctx.chrome.colors;
-    let (_, cols) = pane.screen.size();
+    let (_, cols) = pane.visible_size();
     let mut backgrounds = BumpVec::new_in(arena);
     let mut text = glyphs.row_builder(ctx.screen_size, arena);
     for row in block.rows.clone() {
@@ -622,7 +541,7 @@ fn build_block<'b>(
         let y = ctx.line_height * (f32::from(pane.geometry.y) + f32::from(row) + 1.0);
         // A row scrolled back into view keeps the width it was
         // written at.
-        for (col, cell) in (0..cols.get()).zip(cells) {
+        for (col, cell) in (0..cols).zip(cells) {
             let contents = cell.contents();
             // The second half of a wide character has no text of its
             // own, but isn't a gap: emoji sequences continue past it.
@@ -710,12 +629,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn u32_packs_rrggbbaa() {
-        assert_eq!(Color::u32(0x11223344).inner(), [0x11, 0x22, 0x33, 0x44]);
-        assert_eq!(Color::u32(0xFF000000).inner(), [0xFF, 0x00, 0x00, 0x00]);
-    }
-
-    #[test]
     fn to_wgpu_passes_srgb_through() {
         // GPUI composites in pass-through sRGB: no gamma conversion.
         let c = Color::rgb(0x18, 0x18, 0x18).to_wgpu();
@@ -726,14 +639,4 @@ mod tests {
         assert!((c.a - 1.0).abs() < 1e-9);
     }
 
-    #[test]
-    fn ansi_palette_spot_checks() {
-        // 6x6x6 cube corners.
-        assert_eq!(TerminalColors::DEFAULT.indexed(16).inner(), [0, 0, 0, 0xFF]);
-        assert_eq!(TerminalColors::DEFAULT.indexed(231).inner(), [255, 255, 255, 0xFF]);
-        assert_eq!(TerminalColors::DEFAULT.indexed(196).inner(), [255, 0, 0, 0xFF]);
-        // Grayscale ramp ends.
-        assert_eq!(TerminalColors::DEFAULT.indexed(232).inner(), [8, 8, 8, 0xFF]);
-        assert_eq!(TerminalColors::DEFAULT.indexed(255).inner(), [238, 238, 238, 0xFF]);
-    }
 }

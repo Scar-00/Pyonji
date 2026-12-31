@@ -20,8 +20,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-xinput-dev libegl1-mesa-dev libgles2-mesa-dev libglib2.0-dev libfontconfig-dev libssl-dev
       - run: cargo build --locked --release
-      - run: cargo test --locked
-      - run: cargo clippy --locked --release -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked --release --workspace -- -D warnings
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

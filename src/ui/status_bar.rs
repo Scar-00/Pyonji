@@ -355,6 +355,7 @@ impl Render for StatusBar {
             .map(|this| match &self.mode {
                 Mode::Sessions => this
                     .child(SessionView::new(&self.pyonji))
+                    .children(server_status(&self.pyonji, cx))
                     // The one way in to everything else, so it's always shown.
                     .child(prompt_hints(&[("ctrl+shift+p", "commands")], cx)),
                 Mode::Rename { inital, session } => {
@@ -640,6 +641,21 @@ fn prompt_label(label: &'static str, cx: &App) -> impl IntoElement {
         .text_xs()
         .text_color(theme.accent)
         .child(label)
+}
+
+/// Which server the window is connected to, unless that is simply this
+/// machine's and all is well.
+fn server_status(pyonji: &WeakEntity<Pyonji>, cx: &App) -> Option<impl IntoElement> {
+    let (status, trouble) = pyonji.upgrade()?.read(cx).workspace.status()?;
+    let theme = cx.theme();
+    Some(
+        div()
+            .flex_shrink_0()
+            .px_2()
+            .text_size(px(12.))
+            .text_color(if trouble { theme.warning } else { theme.accent })
+            .child(status),
+    )
 }
 
 fn prompt_hints(hints: &[(&'static str, &'static str)], cx: &App) -> impl IntoElement {

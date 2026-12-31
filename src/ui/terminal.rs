@@ -59,6 +59,12 @@ impl Terminal {
         }
     }
 
+    /// Until the first frame `rows` and `cols` are a guess, which sessions
+    /// that are already running must not be resized to.
+    pub fn is_measured(&self) -> bool {
+        self.scale > 0.0
+    }
+
     pub fn pt_to_term(&self, position: Point<Pixels>) -> (f32, f32) {
         let bounds = self.bounds;
         (
@@ -220,6 +226,7 @@ impl Terminal {
             return;
         };
         let scale_factor = window.scale_factor();
+        let first = !self.is_measured();
         self.scale = scale_factor;
         let target_size = size(
             DevicePixels((f32::from(content_size.width) * scale_factor).round() as i32),
@@ -271,13 +278,17 @@ impl Terminal {
         let rows = ((target_size.height.0 as f32 / (font_size * pyonji.read(cx).line_height))
             as u16)
             .max(1);
-        if cols != self.cols || rows != self.rows {
+        if first || cols != self.cols || rows != self.rows {
             self.cols = cols;
             self.rows = rows;
             pyonji.update(cx, |this, _| {
                 for (id, geometry) in this.tab_layouts(rows, cols) {
-                    this.session_manager
-                        .resize_session(id, geometry.rows, geometry.cols);
+                    this.session_manager.resize_session(
+                        id,
+                        geometry.rows.max(1),
+                        geometry.cols.max(1),
+                        true,
+                    );
                 }
             });
         }

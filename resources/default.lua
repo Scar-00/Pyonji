@@ -5,6 +5,11 @@
 ---@field user_name ?string Login name (your local one if left out).
 ---@field ip string Host name or address.
 
+---@class Server
+---@field name string The name the palette lists it under.
+---@field address string Host name or address, with a port if not 7717.
+---@field key string What `pyonji-server key` prints on that machine.
+
 ---@alias Value<T> T | fun(): T
 
 ---A colour: "#rrggbb", "#rgb", "#rrggbbaa", or an integer like 0x1e1e2e.
@@ -46,6 +51,8 @@
 ---@field fullscreen ?Value<boolean> Start in fullscreen.
 ---@field default_cwd ?Value<string> Directory new sessions start in.
 ---@field ssh_sessions ?SshSession[] SSH targets to offer in the palette.
+---@field servers ?Server[] Pyonji servers on other machines to offer in the palette.
+---@field server_listen ?Value<string> Address to let other machines connect to this one's sessions at, like "0.0.0.0". Read when the server starts.
 ---@field colors ?TerminalColors The terminal's colours; any left out keep their current value.
 
 ---@class Pyonji
@@ -59,11 +66,13 @@
 ---@field active_session ?integer Session id of the focused pane.
 ---@field tab_count integer Number of non-empty tabs.
 ---@field detached_sessions integer[] Ids of detached (hidden) sessions.
+---@field server ?string Name of the server whose sessions are shown; nil for this machine's own.
 ---@field ssh_sessions SshSession[] SSH targets from the config.
 ---@field sessions table<integer, table<integer, integer>> Session ids of each tab's panes, by tab.
 ---@field bind BindFn Run `action` when the key sequence `binding` is pressed.
 ---@field register fun(self: Pyonji, name: string, action: function) Add `action` to the command palette as `name`.
 ---@field config fun(self: Pyonji, config: Config) Apply settings: font, size, cwd, SSH targets.
+---@field connect fun(self: Pyonji?, name: string?) Show the sessions of a server from `servers`, or this machine's own if none is given.
 ---@field open_palette fun(self: Pyonji?) Command palette: filter, pick, run.
 ---@field open_sessions fun(self: Pyonji?) List running and detached sessions to switch to.
 ---@field open_detached fun(self: Pyonji?) List hidden sessions to attach again.
@@ -105,6 +114,11 @@ py:config({
     default_cwd = nil,
     ssh_sessions = {
         -- { name = "server", user_name = "root", ip = "192.168.1.100" }
+    },
+    -- Machines running `pyonji-server --listen 0.0.0.0`. Their sessions keep
+    -- running while nobody is connected.
+    servers = {
+        -- { name = "pi", address = "192.168.1.101", key = "..." }
     },
     -- Terminal colours. Set any subset; the rest keep their defaults.
     -- Bundled schemes: colors = require("lua.themes").catppuccin_mocha
