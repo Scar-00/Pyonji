@@ -17,6 +17,7 @@ mod assets;
 mod client;
 mod commands;
 mod config;
+mod discover;
 mod logging;
 mod lua_complete;
 mod renderer;
@@ -85,8 +86,9 @@ actions!([
 struct Cli {
     /// Directory to open a session in.
     path: Option<PathBuf>,
-    /// Show the sessions of this server from the config's `servers`.
-    #[arg(long, value_name = "NAME")]
+    /// Show the sessions of this server: a name from the config's `servers`,
+    /// or an address.
+    #[arg(long, value_name = "SERVER")]
     connect: Option<String>,
     /// Only run the server that keeps this machine's sessions. The app
     /// starts it by itself when needed.
@@ -95,9 +97,6 @@ struct Cli {
     /// With `--server`, let in apps on other machines at this address.
     #[arg(long, value_name = "ADDRESS", requires = "server")]
     listen: Option<String>,
-    /// Print the key other machines need to connect to this one.
-    #[arg(long)]
-    server_key: bool,
     /// Close every session on this machine and stop its server.
     #[arg(long)]
     stop_server: bool,
@@ -114,11 +113,6 @@ impl Cli {
                     automatic: true,
                 };
                 pyonji_server::run(state, &options)
-            }))
-        } else if self.server_key {
-            Some(run(&|state| {
-                println!("{}", state.key()?);
-                Ok(())
             }))
         } else if self.stop_server {
             Some(run(&pyonji_server::stop))
@@ -271,6 +265,7 @@ impl Pyonji {
         ui::status_bar::init(cx);
         overlay::palette::init(cx);
         overlay::sessions::init(cx);
+        overlay::servers::init(cx);
         overlay::releases::init(cx);
         overlay::opener::init(cx);
     }

@@ -26,12 +26,26 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a server started for this app gets to answer.
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// A server on another machine, from the config's `servers`.
+/// A server on another machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteServer {
     pub name: String,
+    /// A host or IP address, with a port unless it is the default one.
     pub address: String,
-    pub key: String,
+}
+
+impl RemoteServer {
+    /// A server known only by where it is.
+    pub fn at(address: &str) -> Self {
+        Self {
+            name: address.into(),
+            address: address.into(),
+        }
+    }
+
+    pub fn full_address(&self) -> String {
+        pyonji_server::with_default_port(&self.address)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,37 +78,37 @@ impl Target {
 }
 
 fn dial_remote(server: &RemoteServer) -> Result<(Reader, Writer)> {
-    let key = server.key.parse()?;
-    let address = pyonji_server::with_default_port(&server.address);
+    let address = server.full_address();
     let mut failure = None;
+    let mut refusal = None;
     for candidate in address
         .to_socket_addrs()
         .with_context(|| format!("can't find {address}"))?
     {
         match TcpStream::connect_timeout(&candidate, CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                return transport::connect(stream, &key)
-                    .with_context(|| format!("no connection with {address}"));
-            }
+            Ok(stream) => match transport::connect(stream) {
+                Ok(connection) => return Ok(connection),
+                Err(error) => refusal = Some(error),
+            },
             Err(error) => failure = Some(error),
         }
+    }
+    if let Some(error) = refusal {
+        return Err(anyhow!(error).context(format!("no connection with {address}")));
     }
     let reason = failure.map_or_else(|| "it has no address".into(), |error| error.to_string());
     bail!(
         "nothing answers at {address} ({reason}). \
-         Is `pyonji-server --listen 0.0.0.0` running there?"
+         Is `pyonji-server` running there?"
     )
 }
 
 fn dial_local(listen: Option<&str>) -> Result<(Reader, Writer)> {
     let state = StateDir::open()?;
-    let key = state.key()?;
     let deadline = Instant::now() + START_TIMEOUT;
     let mut started = false;
     loop {
-        let error = match pyonji_server::connect_local(&state)
-            .and_then(|stream| transport::connect(stream, &key))
-        {
+        let error = match pyonji_server::connect_local(&state).and_then(transport::connect) {
             Ok(connection) => return Ok(connection),
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                 return Err(anyhow!(error).context(
@@ -102,8 +116,8 @@ fn dial_local(listen: Option<&str>) -> Result<(Reader, Writer)> {
                      `pyonji --stop-server` ends it and its sessions",
                 ));
             }
-            // Anything else, even a refused key, may be a stranger on a port
-            // that a server which is long gone used to have.
+            // Anything else may be a stranger on a port that a server which is
+            // long gone used to have.
             Err(error) => error,
         };
         if !started {
@@ -111,6 +125,14 @@ fn dial_local(listen: Option<&str>) -> Result<(Reader, Writer)> {
             started = true;
         }
         if Instant::now() > deadline {
+            // Servers from before the current opening don't even say no.
+            if let (Ok(None), Some(running)) = (state.lock(), state.running()) {
+                bail!(
+                    "a server that does not understand this Pyonji is still running, likely \
+                     from another release. Ending process {} ends it and its sessions",
+                    running.pid
+                );
+            }
             return Err(anyhow!(error).context(format!(
                 "the server did not start; see {}",
                 state.log_path().display()

@@ -52,7 +52,7 @@
 ---@field default_cwd ?Value<string> Directory new sessions start in.
 ---@field ssh_sessions ?SshSession[] SSH targets to offer in the palette.
 ---@field servers ?Server[] Pyonji servers on other machines to offer in the palette.
----@field server_listen ?Value<string> Address to let other machines connect to this one's sessions at, like "0.0.0.0". Read when the server starts.
+---@field server_listen ?Value<string> Address to let other machines connect to this one's sessions at, like "0.0.0.0". Anyone on the local network or Tailscale can then use them. Read when the server starts.
 ---@field colors ?TerminalColors The terminal's colours; any left out keep their current value.
 
 ---@class Pyonji
@@ -72,9 +72,10 @@
 ---@field bind BindFn Run `action` when the key sequence `binding` is pressed.
 ---@field register fun(self: Pyonji, name: string, action: function) Add `action` to the command palette as `name`.
 ---@field config fun(self: Pyonji, config: Config) Apply settings: font, size, cwd, SSH targets.
----@field connect fun(self: Pyonji?, name: string?) Show the sessions of a server from `servers`, or this machine's own if none is given.
+---@field connect fun(self: Pyonji?, name: string?) Show the sessions of a server from `servers` or at an address, or this machine's own if none is given.
 ---@field open_palette fun(self: Pyonji?) Command palette: filter, pick, run.
 ---@field open_sessions fun(self: Pyonji?) List running and detached sessions to switch to.
+---@field open_servers fun(self: Pyonji?) Find servers nearby and connect to one.
 ---@field open_detached fun(self: Pyonji?) List hidden sessions to attach again.
 ---@field open_releases fun(self: Pyonji?) Check GitHub for a newer Pyonji build.
 ---@field open_opener fun(self: Pyonji?) Pick a file or directory to open in a new session.
@@ -115,10 +116,11 @@ py:config({
     ssh_sessions = {
         -- { name = "server", user_name = "root", ip = "192.168.1.100" }
     },
-    -- Machines running `pyonji-server --listen 0.0.0.0`. Their sessions keep
-    -- running while nobody is connected.
+    -- Machines running `pyonji-server`. Their sessions keep running while
+    -- nobody is connected. Ones on the local network or Tailscale are found
+    -- without being named here; see `py.open_servers()`.
     servers = {
-        -- { name = "pi", address = "192.168.1.101", key = "..." }
+        -- { name = "pi", address = "192.168.1.101" }
     },
     -- Terminal colours. Set any subset; the rest keep their defaults.
     -- Bundled schemes: colors = require("lua.themes").catppuccin_mocha

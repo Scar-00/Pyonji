@@ -20,7 +20,7 @@ use crate::Pyonji;
 use crate::lua_complete::{LspClient, default_command};
 use crate::terminal::SessionId;
 use crate::ui::components::{PyStyled as _, editable_combo_box, text_input};
-use crate::ui::{PyTheme as _, Theme};
+use crate::ui::{OverlayScreen, PyTheme as _, Theme};
 use crate::util;
 
 actions!([
@@ -643,18 +643,36 @@ fn prompt_label(label: &'static str, cx: &App) -> impl IntoElement {
         .child(label)
 }
 
-/// Which server the window is connected to, unless that is simply this
-/// machine's and all is well.
+/// Which server the window is connected to, and the way to another. Quiet
+/// while it is simply this machine's and all is well.
 fn server_status(pyonji: &WeakEntity<Pyonji>, cx: &App) -> Option<impl IntoElement> {
-    let (status, trouble) = pyonji.upgrade()?.read(cx).workspace.status()?;
+    let status = pyonji.upgrade()?.read(cx).workspace.status();
     let theme = cx.theme();
+    let (status, color) = match status {
+        None => ("local".into(), theme.text_muted),
+        Some((status, false)) => (status, theme.accent),
+        Some((status, true)) => (status, theme.warning),
+    };
+    let pyonji = pyonji.clone();
     Some(
-        div()
+        Button::new("server-status")
+            .accessibility_label(format!("Server: {status}. Choose another"))
+            .focusable(false)
+            .tab_stop(false)
             .flex_shrink_0()
             .px_2()
+            .rounded_md()
+            .cursor_pointer()
             .text_size(px(12.))
-            .text_color(if trouble { theme.warning } else { theme.accent })
-            .child(status),
+            .text_color(color)
+            .hover(|style| style.bg(theme.hovered))
+            .child(status)
+            .on_click(move |_, window, cx| {
+                _ = pyonji.update(cx, |py, cx| {
+                    py.overlay
+                        .update(cx, |this, cx| this.open(OverlayScreen::Servers, window, cx));
+                });
+            }),
     )
 }
 

@@ -443,6 +443,15 @@ impl LuaUserData for LuaProxy {
                 Ok(())
             })
         });
+        methods.add_function("open_servers", |lua, this: Option<LuaAnyUserData>| {
+            callable_action!(lua, this => |this: &mut Self| -> LuaResult<()> {
+                let window = this.window.as_mut();
+                this.py.overlay.update(this.cx.app.as_mut(), |this, cx| {
+                    this.open(OverlayScreen::Servers, window, cx);
+                });
+                Ok(())
+            })
+        });
         methods.add_function("open_releases", |lua, this: Option<LuaAnyUserData>| {
             callable_action!(lua, this => |this: &mut Self| -> LuaResult<()> {
                 let window = this.window.as_mut();
@@ -898,7 +907,6 @@ pub(crate) mod util {
             Ok(RemoteServer {
                 name: field("name")?,
                 address: field("address")?,
-                key: field("key")?,
             })
         };
         servers

@@ -4,6 +4,7 @@ use std::{
     num::NonZeroU16,
     ops::Range,
     path::PathBuf,
+    process::Command,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
     time::Duration,
@@ -513,10 +514,12 @@ impl Shared {
     }
 }
 
-fn host_name() -> String {
+pub fn host_name() -> String {
     let from_env = |key| std::env::var(key).ok().filter(|name| !name.is_empty());
     from_env("HOSTNAME")
         .or_else(|| from_env("COMPUTERNAME"))
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        // macOS has neither.
+        .or_else(|| String::from_utf8(Command::new("hostname").output().ok()?.stdout).ok())
         .map_or_else(|| "server".into(), |name| name.trim().into())
 }

@@ -465,6 +465,15 @@ fn builtins() -> Vec<Command> {
             },
         ),
         Command::new(
+            "servers",
+            [],
+            Origin::Remote,
+            "Find Pyonji servers nearby and connect to one",
+            |_, py: &mut Pyonji, window: &mut Window, cx: &mut Context<Pyonji>| {
+                open(OverlayScreen::Servers, py, window, cx);
+            },
+        ),
+        Command::new(
             "rename",
             [Arg::new("name")],
             Origin::Sessions,

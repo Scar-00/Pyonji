@@ -4,7 +4,6 @@
 use std::{
     net::TcpStream,
     ops::Range,
-    path::Path,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -49,7 +48,7 @@ impl Server {
             }
             thread::sleep(Duration::from_millis(20));
         };
-        Client::new(stream, &self.state())
+        Client::new(stream)
     }
 }
 
@@ -70,8 +69,8 @@ struct Client {
 }
 
 impl Client {
-    fn new(stream: TcpStream, state: &StateDir) -> Self {
-        let (mut reader, mut writer) = transport::connect(stream, &state.key().unwrap()).unwrap();
+    fn new(stream: TcpStream) -> Self {
+        let (mut reader, mut writer) = transport::connect(stream).unwrap();
         writer
             .write(&ClientMessage::Hello {
                 colors: TerminalColors::DEFAULT,
@@ -391,7 +390,7 @@ fn each_client_scrolls_and_copies_on_its_own() {
 }
 
 #[test]
-fn only_one_server_runs_and_its_key_is_private() {
+fn only_one_server_runs() {
     let server = Server::start();
     _ = server.connect();
     let manual = Options::default();
@@ -401,12 +400,4 @@ fn only_one_server_runs_and_its_key_is_private() {
         ..manual
     };
     pyonji_server::run(&server.state(), &automatic).unwrap();
-    for file in ["server.key", "server.json"] {
-        assert_eq!(mode(&server.dir.path().join(file)), 0o600);
-    }
-}
-
-fn mode(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt as _;
-    path.metadata().unwrap().permissions().mode() & 0o777
 }

@@ -1,34 +1,28 @@
-//! Encrypted, mutually authenticated messages over TCP.
+//! Messages over plain TCP.
 //!
-//! A Noise `NNpsk0` handshake proves both ends hold the same [`Key`] and
-//! gives each connection fresh keys. Nothing is said to a peer without it,
-//! and nothing a peer sends is acted on before it has proven it took part in
-//! this handshake, so a recorded one can't be replayed.
+//! There is no encryption and no authentication: whoever can reach a server
+//! can use it. Which addresses that is, is for the server to decide.
 //!
-//! The handshake and the opening bytes after it stay the same in every
-//! version, so mismatched versions can still name themselves and any version
-//! can stop any other's server.
+//! The opening exchange stays the same in every version, so mismatched
+//! versions can still name themselves and any version can stop any other's
+//! server.
 
 use std::{
-    io::{self, BufReader, Write as _},
+    io::{self, BufReader, Read as _, Write as _},
     net::{Shutdown, TcpStream},
-    sync::Arc,
     time::Duration,
 };
 
-use serde::{Serialize, de::DeserializeOwned};
-use snow::StatelessTransportState;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{Key, PROTOCOL_VERSION};
+use crate::PROTOCOL_VERSION;
 
-const PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
-const PROLOGUE: &[u8] = b"pyonji-1";
-/// Noise's limit on one encrypted record, and the tag inside it.
-const MAX_RECORD: usize = 65535;
-const TAG: usize = 16;
+/// Starts both sides' first bytes. A web page can make a browser send
+/// requests to servers near it, but not ones that start like this.
+const MAGIC: [u8; 6] = *b"PYONJI";
 /// Far beyond any real message; stops a broken peer from exhausting memory.
 const MAX_FRAME: usize = 256 << 20;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const OPENING_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Clients ping this often, and either end gives up on a peer that has been
@@ -37,96 +31,78 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(5);
 pub const SILENCE_LIMIT: Duration = Duration::from_secs(20);
 
 const OPEN_CONNECT: u8 = b'C';
+const OPEN_PROBE: u8 = b'P';
 const OPEN_STOP: u8 = b'S';
 const REPLY_OK: u8 = b'O';
 const REPLY_VERSION: u8 = b'V';
+const REPLY_REFUSED: u8 = b'R';
 
-/// What a client that proved it holds the key wants.
+/// What a client wants.
 pub enum Opening {
     Connect(Reader, Writer),
+    /// Only to know who is there. Answered already.
+    Probe,
     /// Close every session and exit.
     Stop,
 }
 
-pub struct Reader {
-    stream: BufReader<TcpStream>,
-    state: Arc<StatelessTransportState>,
-    nonce: u64,
-    record: Vec<u8>,
-    plain: Vec<u8>,
-    taken: usize,
+/// Who a server is, for telling apart the ones that are found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    /// The same at every address the server is reached at.
+    pub id: u64,
+    pub host: String,
 }
+
+pub struct Reader(BufReader<TcpStream>);
 
 pub struct Writer {
     stream: TcpStream,
-    state: Arc<StatelessTransportState>,
-    nonce: u64,
-    record: Vec<u8>,
+    buffer: Vec<u8>,
 }
 
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-fn builder(key: &Key) -> io::Result<snow::Builder<'_>> {
-    snow::Builder::new(PATTERN.parse().map_err(invalid)?)
-        .psk(0, key.bytes())
-        .and_then(|builder| builder.prologue(PROLOGUE))
-        .map_err(invalid)
-}
-
-fn write_record(stream: &mut TcpStream, record: &[u8]) -> io::Result<()> {
-    let mut framed = Vec::with_capacity(record.len() + 2);
-    framed.extend((record.len() as u16).to_be_bytes());
-    framed.extend(record);
-    stream.write_all(&framed)
-}
-
-fn read_record(stream: &mut impl io::Read, record: &mut Vec<u8>) -> io::Result<()> {
-    let mut len = [0; 2];
-    stream.read_exact(&mut len)?;
-    record.resize(u16::from_be_bytes(len).into(), 0);
-    stream.read_exact(record)
-}
-
-fn split(stream: TcpStream, state: StatelessTransportState) -> io::Result<(Reader, Writer)> {
-    let state = Arc::new(state);
-    Ok((
-        Reader {
-            stream: BufReader::with_capacity(MAX_RECORD, stream.try_clone()?),
-            state: state.clone(),
-            nonce: 0,
-            record: vec![],
-            plain: vec![],
-            taken: 0,
-        },
-        Writer {
-            stream,
-            state,
-            nonce: 0,
-            record: vec![0; MAX_RECORD],
-        },
-    ))
-}
-
-fn prepare(stream: &TcpStream) -> io::Result<()> {
+fn start(stream: TcpStream, timeout: Duration) -> io::Result<(Reader, Writer)> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let reader = Reader(BufReader::with_capacity(64 << 10, stream.try_clone()?));
+    let buffer = vec![];
+    Ok((reader, Writer { stream, buffer }))
 }
 
-fn initiate(mut stream: TcpStream, key: &Key) -> io::Result<(Reader, Writer)> {
-    prepare(&stream)?;
-    let mut state = builder(key)?.build_initiator().map_err(invalid)?;
-    let mut buffer = vec![0; MAX_RECORD];
-    let len = state.write_message(&[], &mut buffer).map_err(invalid)?;
-    write_record(&mut stream, &buffer[..len])?;
-    let mut record = vec![];
-    read_record(&mut stream, &mut record).map_err(|error| match error.kind() {
-        // All a server says to a wrong key is goodbye.
+/// Say what is wanted, or answer that, along with this side's version.
+fn say(writer: &mut Writer, what: u8) -> io::Result<()> {
+    let [high, low] = PROTOCOL_VERSION.to_be_bytes();
+    let mut opening = MAGIC.to_vec();
+    opening.extend([what, high, low]);
+    writer.stream.write_all(&opening)
+}
+
+/// The other side's half of [`say`], and its version.
+fn hear(reader: &mut Reader) -> io::Result<(u8, u16)> {
+    let mut magic = MAGIC;
+    reader.0.read_exact(&mut magic)?;
+    if magic != MAGIC {
+        return Err(invalid("it does not speak like Pyonji"));
+    }
+    let mut rest = [0; 3];
+    reader.0.read_exact(&mut rest)?;
+    let [what, high, low] = rest;
+    Ok((what, u16::from_be_bytes([high, low])))
+}
+
+fn ask(stream: TcpStream, what: u8, timeout: Duration) -> io::Result<(Reader, Writer, u16)> {
+    let (mut reader, mut writer) = start(stream, timeout)?;
+    say(&mut writer, what)?;
+    let (reply, version) = hear(&mut reader).map_err(|error| match error.kind() {
         io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "the server refused the key",
+            "it hung up. Servers only answer the local network and Tailscale, \
+             and must run the same release",
         ),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
             io::ErrorKind::TimedOut,
@@ -134,76 +110,73 @@ fn initiate(mut stream: TcpStream, key: &Key) -> io::Result<(Reader, Writer)> {
         ),
         _ => error,
     })?;
-    state
-        .read_message(&record, &mut buffer)
-        .map_err(|_| invalid("it did not answer like a Pyonji server"))?;
-    split(stream, state.into_stateless_transport_mode().map_err(invalid)?)
-}
-
-/// The client's side of a new connection.
-pub fn connect(stream: TcpStream, key: &Key) -> io::Result<(Reader, Writer)> {
-    let (mut reader, mut writer) = initiate(stream, key)?;
-    let [high, low] = PROTOCOL_VERSION.to_be_bytes();
-    writer.write_frame(&[OPEN_CONNECT, high, low])?;
-    match reader.read_frame()?[..] {
-        [REPLY_OK, ..] => {}
-        [REPLY_VERSION, high, low] => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "the server speaks protocol {}, this Pyonji {PROTOCOL_VERSION}; \
-                     both must run the same release",
-                    u16::from_be_bytes([high, low])
-                ),
-            ));
-        }
-        _ => return Err(invalid("unknown reply")),
-    }
-    reader.stream.get_ref().set_read_timeout(Some(SILENCE_LIMIT))?;
-    Ok((reader, writer))
-}
-
-/// Ask a server of any version to close every session and exit.
-pub fn stop(stream: TcpStream, key: &Key) -> io::Result<()> {
-    let (mut reader, mut writer) = initiate(stream, key)?;
-    writer.write_frame(&[OPEN_STOP])?;
-    match reader.read_frame()?.first() {
-        Some(&REPLY_OK) => Ok(()),
+    match reply {
+        REPLY_OK => Ok((reader, writer, version)),
+        REPLY_VERSION => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "the server speaks protocol {version}, this Pyonji {PROTOCOL_VERSION}; \
+                 both must run the same release"
+            ),
+        )),
+        REPLY_REFUSED => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "only the server's own machine may do that",
+        )),
         _ => Err(invalid("unknown reply")),
     }
 }
 
-/// The server's side of a new connection.
-pub fn accept(mut stream: TcpStream, key: &Key) -> io::Result<Opening> {
-    prepare(&stream)?;
-    let mut state = builder(key)?.build_responder().map_err(invalid)?;
-    let mut buffer = vec![0; MAX_RECORD];
-    let mut record = vec![];
-    read_record(&mut stream, &mut record)?;
-    state
-        .read_message(&record, &mut buffer)
-        .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "wrong key"))?;
-    let len = state.write_message(&[], &mut buffer).map_err(invalid)?;
-    write_record(&mut stream, &buffer[..len])?;
-    let (mut reader, mut writer) =
-        split(stream, state.into_stateless_transport_mode().map_err(invalid)?)?;
-    match reader.read_frame()?[..] {
-        [OPEN_CONNECT, high, low] if u16::from_be_bytes([high, low]) == PROTOCOL_VERSION => {
-            writer.write_frame(&[REPLY_OK])?;
-            reader.stream.get_ref().set_read_timeout(Some(SILENCE_LIMIT))?;
+/// The client's side of a new connection.
+pub fn connect(stream: TcpStream) -> io::Result<(Reader, Writer)> {
+    let (reader, writer, _) = ask(stream, OPEN_CONNECT, OPENING_TIMEOUT)?;
+    reader.0.get_ref().set_read_timeout(Some(SILENCE_LIMIT))?;
+    Ok((reader, writer))
+}
+
+/// Who is at the other end, and the protocol version it speaks.
+pub fn probe(stream: TcpStream, timeout: Duration) -> io::Result<(Identity, u16)> {
+    let (mut reader, _writer, version) = ask(stream, OPEN_PROBE, timeout)?;
+    Ok((reader.read()?, version))
+}
+
+/// Ask a server of any version to close every session and exit.
+pub fn stop(stream: TcpStream) -> io::Result<()> {
+    ask(stream, OPEN_STOP, OPENING_TIMEOUT).map(|_| ())
+}
+
+/// The server's side of a new connection. Only a client that is `local` may
+/// stop it.
+pub fn accept(stream: TcpStream, identity: &Identity, local: bool) -> io::Result<Opening> {
+    let (mut reader, mut writer) = start(stream, OPENING_TIMEOUT)?;
+    match hear(&mut reader)? {
+        (OPEN_CONNECT, PROTOCOL_VERSION) => {
+            say(&mut writer, REPLY_OK)?;
+            reader.0.get_ref().set_read_timeout(Some(SILENCE_LIMIT))?;
             Ok(Opening::Connect(reader, writer))
         }
-        [OPEN_CONNECT, ..] => {
-            let [high, low] = PROTOCOL_VERSION.to_be_bytes();
-            writer.write_frame(&[REPLY_VERSION, high, low])?;
+        (OPEN_CONNECT, version) => {
+            say(&mut writer, REPLY_VERSION)?;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "the client runs another release",
+                format!("the client speaks protocol {version}"),
             ))
         }
-        [OPEN_STOP, ..] => {
-            writer.write_frame(&[REPLY_OK])?;
+        (OPEN_PROBE, _) => {
+            say(&mut writer, REPLY_OK)?;
+            writer.write(identity)?;
+            Ok(Opening::Probe)
+        }
+        (OPEN_STOP, _) if local => {
+            say(&mut writer, REPLY_OK)?;
             Ok(Opening::Stop)
+        }
+        (OPEN_STOP, _) => {
+            say(&mut writer, REPLY_REFUSED)?;
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "another machine asked the server to stop",
+            ))
         }
         _ => Err(invalid("unknown opening")),
     }
@@ -214,36 +187,19 @@ pub fn encode(message: &impl Serialize) -> Vec<u8> {
 }
 
 impl Reader {
-    fn read_plain(&mut self, mut out: &mut [u8]) -> io::Result<()> {
-        while !out.is_empty() {
-            if self.taken == self.plain.len() {
-                read_record(&mut self.stream, &mut self.record)?;
-                self.plain.resize(self.record.len(), 0);
-                let len = self
-                    .state
-                    .read_message(self.nonce, &self.record, &mut self.plain)
-                    .map_err(invalid)?;
-                self.plain.truncate(len);
-                self.nonce += 1;
-                self.taken = 0;
-            }
-            let len = out.len().min(self.plain.len() - self.taken);
-            out[..len].copy_from_slice(&self.plain[self.taken..self.taken + len]);
-            self.taken += len;
-            out = &mut out[len..];
-        }
-        Ok(())
-    }
-
     fn read_frame(&mut self) -> io::Result<Vec<u8>> {
         let mut len = [0; 4];
-        self.read_plain(&mut len)?;
+        self.0.read_exact(&mut len)?;
         let len = u32::from_be_bytes(len) as usize;
         if len > MAX_FRAME {
             return Err(invalid("oversized message"));
         }
-        let mut frame = vec![0; len];
-        self.read_plain(&mut frame)?;
+        // Grows with what arrives rather than with what was announced.
+        let mut frame = vec![];
+        (&mut self.0).take(len as u64).read_to_end(&mut frame)?;
+        if frame.len() < len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         Ok(frame)
     }
 
@@ -256,24 +212,11 @@ impl Reader {
 impl Writer {
     /// Sends an [`encode`]d message.
     pub fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
-        let mut head = Vec::with_capacity(4 + frame.len().min(MAX_RECORD));
-        head.extend((frame.len() as u32).to_be_bytes());
-        // Small messages, which is most of them, fit in one record.
-        let first = frame.len().min(MAX_RECORD - TAG - head.len());
-        head.extend(&frame[..first]);
-        self.write_plain(&head)?;
-        frame[first..]
-            .chunks(MAX_RECORD - TAG)
-            .try_for_each(|chunk| self.write_plain(chunk))
-    }
-
-    fn write_plain(&mut self, plain: &[u8]) -> io::Result<()> {
-        let len = self
-            .state
-            .write_message(self.nonce, plain, &mut self.record)
-            .map_err(invalid)?;
-        self.nonce += 1;
-        write_record(&mut self.stream, &self.record[..len])
+        // In one piece, so a small message is a single packet.
+        self.buffer.clear();
+        self.buffer.extend((frame.len() as u32).to_be_bytes());
+        self.buffer.extend(frame);
+        self.stream.write_all(&self.buffer)
     }
 
     pub fn write(&mut self, message: &impl Serialize) -> io::Result<()> {
@@ -301,24 +244,33 @@ mod tests {
 
     use super::*;
 
-    fn pair(server: Key, client: &Key) -> (io::Result<Opening>, io::Result<(Reader, Writer)>) {
+    fn identity() -> Identity {
+        Identity {
+            id: 7,
+            host: "pi".into(),
+        }
+    }
+
+    fn with_server<T>(
+        local: bool,
+        client: impl FnOnce(TcpStream) -> T,
+    ) -> (io::Result<Opening>, T) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let accepting = thread::spawn(move || accept(listener.accept().unwrap().0, &server));
-        let connected = connect(TcpStream::connect(address).unwrap(), client);
-        (accepting.join().unwrap(), connected)
+        let accepting =
+            thread::spawn(move || accept(listener.accept().unwrap().0, &identity(), local));
+        let result = client(TcpStream::connect(address).unwrap());
+        (accepting.join().unwrap(), result)
     }
 
     #[test]
     fn messages_of_every_size_arrive_whole() {
-        let key = Key::generate().unwrap();
-        let (server, client) = pair(key.clone(), &key);
         let (Ok(Opening::Connect(mut reader, _writer)), Ok((_reader, mut writer))) =
-            (server, client)
+            with_server(false, connect)
         else {
             panic!("no connection");
         };
-        let sizes = [0, 1, 65_514, 65_515, 65_516, 65_519, 300_000];
+        let sizes = [0, 1, 65_535, 65_536, 300_000];
         let sending = thread::spawn(move || {
             for size in sizes {
                 writer.write(&vec![7u8; size]).unwrap();
@@ -331,10 +283,26 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_key_gets_nowhere() {
-        let (server, client) = pair(Key::generate().unwrap(), &Key::generate().unwrap());
-        assert!(server.is_err());
-        let error = client.err().expect("refused");
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    fn a_probe_says_who_is_there() {
+        let (opening, found) = with_server(false, |stream| probe(stream, Duration::from_secs(5)));
+        assert!(matches!(opening, Ok(Opening::Probe)));
+        assert_eq!(found.unwrap(), (identity(), PROTOCOL_VERSION));
+    }
+
+    #[test]
+    fn only_the_same_machine_can_stop_a_server() {
+        let (opening, stopped) = with_server(true, stop);
+        assert!(matches!(opening, Ok(Opening::Stop)) && stopped.is_ok());
+        let (opening, stopped) = with_server(false, stop);
+        assert!(opening.is_err());
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_browser_gets_nowhere() {
+        let (opening, ()) = with_server(true, |mut stream| {
+            stream.write_all(b"POST / HTTP/1.1\r\n\r\n").unwrap();
+        });
+        assert!(opening.is_err());
     }
 }

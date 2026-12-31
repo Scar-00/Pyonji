@@ -1,60 +1,13 @@
-//! Where a server keeps its key and says how to reach it.
+//! Where a server says how to reach it from its own machine.
 
 use std::{
-    fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Write as _},
+    io::Write as _,
     path::{Path, PathBuf},
-    str::FromStr,
 };
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
-
-/// The secret both ends must hold. Whoever has it can run commands as the
-/// server's user.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Key([u8; 32]);
-
-impl Key {
-    pub fn generate() -> Result<Self> {
-        let mut key = [0; 32];
-        getrandom::fill(&mut key).context("no randomness for a key")?;
-        Ok(Self(key))
-    }
-
-    pub fn bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Key {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Key(..)")
-    }
-}
-
-impl fmt::Display for Key {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
-    }
-}
-
-impl FromStr for Key {
-    type Err = anyhow::Error;
-
-    fn from_str(text: &str) -> Result<Self> {
-        let text = text.trim();
-        if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            bail!("a server key is 64 hexadecimal digits");
-        }
-        let mut key = [0; 32];
-        for (index, byte) in key.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)?;
-        }
-        Ok(Self(key))
-    }
-}
 
 /// How to reach the running server from the same machine.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -97,38 +50,6 @@ impl StateDir {
 
     pub fn log_path(&self) -> PathBuf {
         self.0.join("server.log")
-    }
-
-    /// The machine's key, made on first use.
-    pub fn key(&self) -> Result<Key> {
-        let path = self.0.join("server.key");
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                return text
-                    .parse()
-                    .with_context(|| format!("{} is damaged", path.display()));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", path.display()));
-            }
-        }
-        // Written aside and linked into place: whoever loses the race to make
-        // the key reads the winner's, and nobody sees half a key.
-        let key = Key::generate()?;
-        let temporary = self.0.join(format!("server.key.{}", std::process::id()));
-        write_private(&temporary, key.to_string().as_bytes())?;
-        let linked = fs::hard_link(&temporary, &path);
-        _ = fs::remove_file(&temporary);
-        match linked {
-            Ok(()) => Ok(key),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                fs::read_to_string(&path)?.parse()
-            }
-            Err(error) => {
-                Err(error).with_context(|| format!("failed to write {}", path.display()))
-            }
-        }
     }
 
     pub fn running(&self) -> Option<Running> {
@@ -176,18 +97,4 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
         .open(path)
         .and_then(|mut file| file.write_all(contents))
         .with_context(|| format!("failed to write {}", path.display()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keys_survive_being_written_down() {
-        let key = Key::generate().unwrap();
-        assert_eq!(key.to_string().parse::<Key>().unwrap(), key);
-        assert_eq!(format!("{key:?}"), "Key(..)");
-        assert!("abc".parse::<Key>().is_err());
-        assert!("zz".repeat(32).parse::<Key>().is_err());
-    }
 }

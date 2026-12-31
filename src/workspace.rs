@@ -3,7 +3,7 @@
 use pyonji_protocol::{ClientMessage, Layout, ServerMessage, SessionInfo};
 
 use crate::{
-    client::{Connection, Target, Update},
+    client::{Connection, RemoteServer, Target, Update},
     *,
 };
 
@@ -35,10 +35,15 @@ impl Workspace {
 
     /// The remote server the window is connected to, if it isn't this
     /// machine's own.
+    pub fn remote(&self) -> Option<&RemoteServer> {
+        match self.target()? {
+            Target::Local { .. } => None,
+            Target::Remote(server) => Some(server),
+        }
+    }
+
     pub fn remote_name(&self) -> Option<&str> {
-        self.target()
-            .filter(|target| !target.is_local())
-            .map(Target::name)
+        Some(&self.remote()?.name)
     }
 
     pub fn is_local(&self) -> bool {
@@ -65,30 +70,48 @@ impl Workspace {
 }
 
 impl Pyonji {
-    /// Show the sessions of the configured server called `name`, or of this
-    /// machine's when there is none.
+    /// Show the sessions of the configured server called `name`, or else of
+    /// the one at that address. Without a name, this machine's.
     pub fn connect(
         &mut self,
         name: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let target = match name.filter(|name| *name != "local") {
+        let server = name
+            .filter(|name| *name != "local")
+            .map(|name| {
+                let configured = self.servers.iter().find(|server| server.name == name);
+                match configured {
+                    Some(server) => Ok(server.clone()),
+                    None if name.is_empty() || name.contains(char::is_whitespace) => Err(anyhow!(
+                        "`{name}` is neither in the config's `servers` nor an address"
+                    )),
+                    None => Ok(RemoteServer::at(name)),
+                }
+            })
+            .transpose()?;
+        self.connect_to(server, window, cx);
+        Ok(())
+    }
+
+    /// Show the sessions of `server`, or of this machine when there is none.
+    pub fn connect_to(
+        &mut self,
+        server: Option<RemoteServer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match server {
             None => Target::Local {
                 listen: self.server_listen.clone(),
             },
-            Some(name) => Target::Remote(
-                self.servers
-                    .iter()
-                    .find(|server| server.name == name)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("`servers` in the config has no `{name}`"))?,
-            ),
+            Some(server) => Target::Remote(server),
         };
         if self.workspace.target() == Some(&target) && !self.workspace.lost {
             self.workspace.next = None;
             cx.notify();
-            return Ok(());
+            return;
         }
         self.workspace.links += 1;
         let id = self.workspace.links;
@@ -107,7 +130,6 @@ impl Pyonji {
         })
         .detach();
         cx.notify();
-        Ok(())
     }
 
     fn on_update(&mut self, link: u64, update: Update, window: &mut Window, cx: &mut Context<Self>) {
@@ -128,7 +150,7 @@ impl Pyonji {
                     let error = PushError::new(format!("{error:#}")).autohide(false);
                     window.dispatch_action(Box::new(error), cx);
                     if was_remote && self.workspace.current.is_none() {
-                        self.connect(None, window, cx).log();
+                        self.connect_to(None, window, cx);
                     }
                 }
             }
@@ -215,7 +237,7 @@ impl Pyonji {
             if self.workspace.is_local() {
                 cx.quit();
             } else {
-                self.connect(None, window, cx).log();
+                self.connect_to(None, window, cx);
             }
         }
     }

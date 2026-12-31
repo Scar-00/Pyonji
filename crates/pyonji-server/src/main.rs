@@ -7,18 +7,17 @@ use pyonji_server::Options;
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Accept apps on other machines at this address, such as `0.0.0.0` or
-    /// `192.168.1.5:7717`. They need the key.
-    #[arg(long, value_name = "ADDRESS")]
-    listen: Option<String>,
+    /// Accept apps on other machines at this address. Anyone on the local
+    /// network or Tailscale who can reach it can run commands as this user;
+    /// `127.0.0.1` keeps to this machine.
+    #[arg(long, value_name = "ADDRESS", default_value = "0.0.0.0")]
+    listen: String,
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Print the key an app needs to connect to this machine.
-    Key,
     /// Close every session and stop the running server.
     Stop,
 }
@@ -30,14 +29,10 @@ fn main() -> Result<()> {
         None => pyonji_server::run(
             &state_dir,
             &Options {
-                listen: cli.listen,
+                listen: Some(cli.listen),
                 automatic: false,
             },
         ),
-        Some(Command::Key) => {
-            println!("{}", state_dir.key()?);
-            Ok(())
-        }
         Some(Command::Stop) => pyonji_server::stop(&state_dir),
     }
 }

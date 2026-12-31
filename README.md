@@ -113,41 +113,46 @@ the size of the window that last used it.
 
 | Command | |
 |---|---|
-| `pyonji --connect pi` | open showing the server `pi` from the config |
+| `pyonji --connect pi` | open showing the server `pi` from the config, or at that address |
 | `pyonji --stop-server` | close this machine's sessions and stop its server |
-| `pyonji --server-key` | print the key other machines need to connect here |
 
 To reach another machine's sessions, run a server there. `pyonji-server` is
 the same server without the app, and builds without any graphics libraries:
 
 ```bash
 cargo build --locked --release -p pyonji-server
-pyonji-server --listen 0.0.0.0   # port 7717 unless the address names one
-pyonji-server key                # the key for the config below
+pyonji-server                    # port 7717; `--listen ADDRESS` changes that
 pyonji-server stop
 ```
 
 Or, to share the sessions of a machine that runs the app, set
 `server_listen = "0.0.0.0"` in its config. That is read when its server
-starts, so stop a running one first.
+starts, so stop a running one first. Either way the machine's firewall has to
+let in TCP port 7717.
 
-Then name it in the config of the machine to connect from, and pick
-`server: pi` in the command palette, or bind `py.connect("pi")`.
-`server: local` goes back.
+Then click the server's name in the status bar, or run `servers` from the
+command palette. It lists the servers it finds on the local network and on
+Tailscale, and takes an address for any other. Finding them means trying port
+7717 on the addresses around this machine's own and on Tailscale peers that
+are online, each time the list is opened.
+
+Servers can also be named in the config, which offers them in the palette as
+`server: pi` and to `py.connect("pi")`:
 
 ```lua
 py:config({
     servers = {
-        { name = "pi", address = "192.168.1.101", key = "..." },
+        { name = "pi", address = "192.168.1.101" },
     },
 })
 ```
 
-Connections are encrypted and need the key at both ends (Noise `NNpsk0`).
-**Whoever has the key can run commands as the server's user**, so treat it
-like a private key. Deleting `server.key` from the state directory
-(`~/.local/share/pyonji`, `%LOCALAPPDATA%\pyonji`) and restarting the server
-makes a new one. Both ends must run the same release.
+**There is no password and no encryption.** A server only answers addresses
+on the local network (private, link-local) and Tailscale, but anyone there can
+run commands as the server's user, and other users of its machine can too.
+Don't run one on a network with people you don't trust, or keep it to
+Tailscale with `--listen` and the machine's Tailscale address. Both ends must
+run the same release.
 
 Reboots and `--stop-server` do end sessions; only the app comes and goes.
 
@@ -248,7 +253,7 @@ py:bind('<ctrl-b> p', py.open_palette())
 ```
 
 The built-in commands are `switch`, `next-tab`, `prev-tab`, `close`,
-`move-to`, `split-h`, `split-v`, `focus-next-pane`, `detach`, `detached`, `rename`, `ssh`,
+`move-to`, `split-h`, `split-v`, `focus-next-pane`, `detach`, `detached`, `servers`, `rename`, `ssh`,
 `open-in`, `sessions`, `releases`, `commands`, `lua` and `reload-config`. Tabs
 are written 1-based, the way the status bar counts them; sessions by the bare
 number the status bar shows.
@@ -270,6 +275,7 @@ end);
 |---|---|
 | `py:open_palette()` | command palette |
 | `py:open_sessions()` | session list |
+| `py:open_servers()` | servers nearby, to connect to one |
 | `py:open_detached()` | detached sessions and attachment destination |
 | `py:open_opener()` | directory picker |
 | `py:open_releases()` | release screen and updater |
@@ -315,7 +321,6 @@ move the language server's suggestions instead of walking what came before.
   inputs, buttons, scrollbars, and the theme
 - [vt100](https://github.com/doy/vt100-rust) — terminal emulation
 - [portable-pty](https://github.com/wezterm/wezterm) — local PTYs
-- [snow](https://github.com/mcginty/snow) — the Noise protocol, for server connections
 - [ssh2](https://github.com/alexcrichton/ssh2-rs) — SSH
 - [swash](https://github.com/BrianSharpe/swash) — font shaping and rasterising
 - [mlua](https://github.com/mlua-rs/mlua) — Lua, vendored build
